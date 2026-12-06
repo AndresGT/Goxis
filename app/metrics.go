@@ -2,8 +2,8 @@ package goxis
 
 import (
 	"fmt"
+	"github.com/AndresGT/Goxis/engine"
 	"math"
-	"net/http"
 	"runtime"
 	"sort"
 	"strings"
@@ -359,13 +359,13 @@ func methodRecommendations(metric methodMetric) []panelRecommendation {
 
 func methodCapacityReview(method string) string {
 	switch method {
-	case http.MethodGet, http.MethodHead:
+	case "GET", "HEAD":
 		return "Si las rutas son públicas o dependen de recursos limitados, revisa RateLimit y el costo de lectura; configura límites por ruta según la capacidad real."
-	case http.MethodPost:
+	case "POST":
 		return "Si las rutas crean trabajo costoso, revisa RateLimit, MaxConcurrent y QueueLimit para proteger dependencias y evitar acumulación."
-	case http.MethodPut, http.MethodPatch:
+	case "PUT", "PATCH":
 		return "Si estas actualizaciones compiten por los mismos registros, revisa RateLimit, MaxConcurrent y QueueLimit junto con los bloqueos de base de datos."
-	case http.MethodDelete:
+	case "DELETE":
 		return "Si el borrado es costoso, revisa RateLimit y concurrencia; limita la cola para que las cascadas no saturen la base de datos."
 	default:
 		return "Revisa RateLimit, MaxConcurrent y QueueLimit de las rutas de mayor tráfico frente a la capacidad de sus dependencias."
@@ -374,13 +374,13 @@ func methodCapacityReview(method string) string {
 
 func methodLatencyReview(method string) string {
 	switch method {
-	case http.MethodGet, http.MethodHead:
+	case "GET", "HEAD":
 		return "Revisa consultas e índices de lectura, tamaño de las respuestas y uso de caché; comprueba también las dependencias llamadas por estas rutas."
-	case http.MethodPost:
+	case "POST":
 		return "Revisa validaciones, transacciones y llamadas externas; mueve trabajo no esencial a una cola cuando sea seguro hacerlo."
-	case http.MethodPut, http.MethodPatch:
+	case "PUT", "PATCH":
 		return "Revisa consultas de actualización, bloqueos y duración de transacciones; verifica si el handler realiza trabajo externo en línea."
-	case http.MethodDelete:
+	case "DELETE":
 		return "Revisa cascadas, limpieza y bloqueos en base de datos; considera separar tareas de borrado pesado en un trabajo en segundo plano."
 	default:
 		return "Revisa el handler, las dependencias externas y la configuración de concurrencia/colas de las rutas más lentas."
@@ -389,13 +389,13 @@ func methodLatencyReview(method string) string {
 
 func methodErrorReview(method string) string {
 	switch method {
-	case http.MethodGet, http.MethodHead:
+	case "GET", "HEAD":
 		return "Correlaciona las rutas de lectura con los logs de error y revisa timeouts de base de datos, caché y dependencias externas."
-	case http.MethodPost:
+	case "POST":
 		return "Revisa fallos de validación interna, transacciones y servicios externos; confirma que los reintentos no dupliquen operaciones."
-	case http.MethodPut, http.MethodPatch:
+	case "PUT", "PATCH":
 		return "Inspecciona errores de persistencia, conflictos de concurrencia y transacciones parciales en las rutas de actualización."
-	case http.MethodDelete:
+	case "DELETE":
 		return "Revisa restricciones, dependencias y errores de cascada; comprueba que la operación sea reintentable de forma segura."
 	default:
 		return "Correlaciona los 5xx con los logs del handler y revisa límites de tiempo, dependencias y capacidad de la cola."
@@ -404,7 +404,7 @@ func methodErrorReview(method string) string {
 
 func roundMetric(value float64) float64 { return math.Round(value*100) / 100 }
 
-func (app *App) requestRecord(request *http.Request, status int, duration time.Duration) requestRecord {
+func (app *App) requestRecord(request *engine.Request, status int, duration time.Duration) requestRecord {
 	path := cleanPath(request.URL.Path)
 	route := request.Method + " unmatched"
 	group := ""
@@ -425,6 +425,6 @@ func (app *App) requestRecord(request *http.Request, status int, duration time.D
 		Timestamp: time.Now(), Method: request.Method, Route: route, Group: group,
 		Path: safeRequestURI(request.URL), Status: status,
 		DurationMS: roundMetric(float64(duration) / float64(time.Millisecond)),
-		ClientIP:   remoteIP(request.RemoteAddr), RequestID: requestIDFromRequest(request),
+		ClientIP:   remoteIP(request.RemoteAddr), RequestID: request.RequestID,
 	}
 }

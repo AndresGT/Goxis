@@ -1,32 +1,15 @@
 package goxis
 
-import (
-	"net/http"
-	"testing"
-	"time"
-)
+import "testing"
 
-func TestHTTPServerUsesSecureDefaults(t *testing.T) {
-	server, err := New().NewHTTPServer(":0", nil)
-	if err != nil {
+func TestNativeServerConfiguration(t *testing.T) {
+	if _, err := New().NewNativeServer(); err != nil {
 		t.Fatal(err)
 	}
-	if server.ReadHeaderTimeout <= 0 || server.ReadTimeout <= 0 || server.WriteTimeout <= 0 || server.IdleTimeout <= 0 || server.MaxHeaderBytes <= 0 {
-		t.Fatalf("server has unbounded defaults: %+v", server)
-	}
-}
-
-func TestHTTPServerConfigCanDisableWriteTimeoutForStreaming(t *testing.T) {
-	cfg := DefaultHTTPServerConfig()
-	cfg.WriteTimeout = 0
-	server, err := New(WithHTTPServerConfig(cfg)).NewHTTPServer(":0", http.NotFoundHandler())
-	if err != nil {
+	if _, err := New(WithHTTPServerConfig(HTTPServerConfig{MaxHeaderBytes: 128})).NewNativeServer(); err != nil {
 		t.Fatal(err)
 	}
-	if server.WriteTimeout != 0 {
-		t.Fatalf("WriteTimeout=%s, want 0", server.WriteTimeout)
-	}
-	if server.ReadHeaderTimeout != 5*time.Second {
-		t.Fatalf("ReadHeaderTimeout=%s", server.ReadHeaderTimeout)
+	if _, err := New(WithHTTPServerConfig(HTTPServerConfig{MaxHeaderBytes: -1})).NewNativeServer(); err == nil {
+		t.Fatal("accepted negative limit")
 	}
 }

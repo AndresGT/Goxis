@@ -23,6 +23,7 @@ type Route struct {
 }
 
 type routeEntry struct {
+	contract      *typedContract
 	method        string
 	path          string
 	group         string
@@ -86,6 +87,10 @@ func (group *Group) Group(prefix string, options ...GroupOption) *Group {
 
 // RegisterRoutes adds routes relative to this group's prefix.
 func (group *Group) RegisterRoutes(routes []Route) error {
+	return group.registerRoutes(routes, nil)
+}
+
+func (group *Group) registerRoutes(routes []Route, contract *typedContract) error {
 	entries := make([]routeEntry, 0, len(routes))
 	batch := make(map[string]bool, len(routes))
 	for _, route := range routes {
@@ -113,12 +118,16 @@ func (group *Group) RegisterRoutes(routes []Route) error {
 			}
 			permissions = append(permissions, mapped)
 		}
+		if !group.app.openAPIDisabled && documentationPath(path) && (method == GET || method == HEAD) {
+			return fmt.Errorf("%w: %s is reserved for API documentation", ErrDuplicateRoute, path)
+		}
 		key := method + " " + path
 		if batch[key] {
 			return fmt.Errorf("%w: %s", ErrDuplicateRoute, key)
 		}
 		batch[key] = true
 		entries = append(entries, routeEntry{
+			contract:   contract,
 			method:     method,
 			path:       path,
 			group:      group.prefix,

@@ -62,7 +62,10 @@ func (s *SQLStore) Rotate(old string, n RefreshRecord) (RotationStatus, error) {
 		return RotationRejected, err
 	}
 	defer tx.Rollback()
-	sel := fmt.Sprintf("SELECT family_id,user_id,session_id,active,consumed,expires_at FROM %s WHERE token_id=%s", s.table, s.q(1))
+	// Serialize contenders in the database, including callers in other
+	// processes. At snapshot isolation the database may return a serialization
+	// error; propagate it rather than reporting an uncommitted reuse revocation.
+	sel := fmt.Sprintf("SELECT family_id,user_id,session_id,active,consumed,expires_at FROM %s WHERE token_id=%s FOR UPDATE", s.table, s.q(1))
 	var family, user, session string
 	var active, consumed bool
 	var exp int64
@@ -91,7 +94,10 @@ func (s *SQLStore) Rotate(old string, n RefreshRecord) (RotationStatus, error) {
 	if err != nil {
 		return RotationRejected, err
 	}
-	count, _ := res.RowsAffected()
+	count, err := res.RowsAffected()
+	if err != nil {
+		return RotationRejected, err
+	}
 	if count != 1 {
 		return RotationRejected, nil
 	}

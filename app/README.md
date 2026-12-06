@@ -1,6 +1,6 @@
 # `app` — núcleo de Goxis
 
-El paquete se importa como `goxis` y contiene la aplicación HTTP, registro de rutas, grupos, contexto, middleware de handler, políticas de acceso, rate limit y colas por ruta. No depende de Gin, Fiber ni de `net/http` como API de rutas; usa `net/http` internamente como transporte.
+El paquete se importa como `goxis` y contiene la aplicación HTTP, registro de rutas, grupos, contexto, middleware de handler, políticas de acceso, rate limit y colas por ruta. Usa el motor HTTP/1.1 propio de Goxis.
 
 ## Crear e iniciar una aplicación
 
@@ -85,18 +85,18 @@ La IP se obtiene de `RemoteAddr`; Goxis no confía en `X-Forwarded-For` sin conf
 
 ## Middleware de aplicación
 
-`app.Use` agrega middleware que recibe un `*goxis.Context`; `goxis.WithMiddleware(...)` lo agrega a un grupo. Middlewares HTTP externos a la API de handlers se conectan con `middleware.CORS(config)(app)` o se pasan a `RunHandler`. CORS se documenta en [middleware/README.md](../middleware/README.md).
+`app.Use` agrega middleware que recibe un `*goxis.Context`; `goxis.WithMiddleware(...)` lo agrega a un grupo. CORS se registra con `middleware.CORS(config)(app)`. CORS se documenta en [middleware/README.md](../middleware/README.md).
 
 ## Servidor
 
-`app.Run(":8080")` inicia el listener con timeouts y límites de cabecera seguros. Ajusta esos valores con `WithHTTPServerConfig`; cero desactiva un timeout. `MaxHeaderBytes: 0` usa el valor predeterminado de `net/http`. En endpoints de streaming puedes establecer `WriteTimeout: 0`.
+`app.Run(":8080")` inicia el listener con timeouts y límites de cabecera seguros. Ajusta esos valores con `WithHTTPServerConfig`; cero selecciona los límites predeterminados del motor.
 
-Para controlar el apagado ordenado, crea el servidor con `NewHTTPServer`, inicia `Serve` en una goroutine y llama `Shutdown(ctx)` cuando recibas la señal de cierre:
+Para controlar el apagado ordenado, crea el servidor con `NewNativeServer`, inicia `Serve` en una goroutine y llama `Shutdown(ctx)` cuando recibas la señal de cierre:
 
 ```go
-server, err := app.NewHTTPServer(":8080", app)
+server, err := app.NewNativeServer()
 if err != nil { return err }
-listener, err := net.Listen("tcp", server.Addr)
+listener, err := net.Listen("tcp", ":8080")
 if err != nil { return err }
 go func() { _ = server.Serve(listener) }()
 // al cerrar:
@@ -105,9 +105,76 @@ defer cancel()
 return server.Shutdown(ctx)
 ```
 
-`RunHandler(addr, handler)` permite envolver el app, por ejemplo con CORS. Goxis imprime al registrar rutas y escribe un access log estilo Gin con fecha, status, duración, IP, método y URI. Oculta automáticamente valores de parámetros comunes de credenciales (`token`, `access_token`, `password`, `api_key`, entre otros); evita de todos modos incluir secretos en URLs. El color del status depende de su clase HTTP y el formato JSON del logger sigue produciendo JSON estructurado.
+Goxis imprime al registrar rutas y escribe un access log estilo Gin con fecha, status, duración, IP, método y URI. Oculta automáticamente valores de parámetros comunes de credenciales (`token`, `access_token`, `password`, `api_key`, entre otros); evita de todos modos incluir secretos en URLs. El color del status depende de su clase HTTP y el formato JSON del logger sigue produciendo JSON estructurado.
 
 Al inicio de cada request, Goxis genera un ID aleatorio de 128 bits, ignora cualquier `X-Request-ID` entrante y devuelve el nuevo valor en la respuesta. Está disponible en handlers con `ctx.RequestID()` y aparece como `request_id` en los access logs de texto y JSON. Puedes propagarlo a logs de servicios o auditoría para correlacionar eventos de una misma petición.
+
+### HTTPS sobre TCP y HTTP/3 sobre UDP
+
+Crea una sola aplicación para compartir rutas, middleware, métricas y panel
+entre los listeners. Añade `goxis.WithHTTP3Advertisement(8443)` junto a las
+opciones que ya usas en `goxis.New`. El puerto debe ser el UDP público y
+puede coincidir con el TCP. Usa un certificado válido para el nombre del
+origen en ambos listeners.
+
+Una vez configurada la aplicación y registradas las rutas, inicia los dos
+servidores. Este ejemplo usa un contexto `ctx` cancelable y un `tlsConfig`
+con el certificado ya cargado. Importa `context`, `errors`, `net`, `time`
+y `github.com/AndresGT/Goxis/engine`.
+
+```go
+tcpServer, err := app.NewNativeServer()
+if err != nil {
+    return err
+}
+listener, err := net.Listen("tcp", ":8443")
+if err != nil {
+    return err
+}
+defer listener.Close()
+
+tcpDone := make(chan error, 1)
+go func() {
+    err := tcpServer.ServeTLS(listener, tlsConfig)
+    if errors.Is(err, engine.ErrServerClosed) {
+        err = nil
+    }
+    tcpDone <- err
+}()
+
+quicCtx, cancelQUIC := context.WithCancel(ctx)
+defer cancelQUIC()
+udpDone := make(chan error, 1)
+go func() { udpDone <- app.RunHTTP3(quicCtx, ":8443", tlsConfig) }()
+
+var serveErr error
+select {
+case <-ctx.Done():
+case serveErr = <-tcpDone:
+    tcpDone = nil
+case serveErr = <-udpDone:
+    udpDone = nil
+}
+cancelQUIC() // GOAWAY y drenaje de solicitudes HTTP/3
+shutdownCtx, cancelTCP := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancelTCP()
+shutdownErr := tcpServer.Shutdown(shutdownCtx)
+if shutdownErr != nil {
+    _ = tcpServer.Close()
+}
+if tcpDone != nil {
+    serveErr = errors.Join(serveErr, <-tcpDone)
+}
+if udpDone != nil {
+    serveErr = errors.Join(serveErr, <-udpDone)
+}
+return errors.Join(serveErr, shutdownErr, app.Close())
+```
+
+El panel conserva la URL y la cookie de sesión al cambiar de transporte.
+El flujo SSE puede reconectar si se interrumpe la conexión. Sigue la
+[verificación en navegador](../engine/README.md#verificación-en-navegador)
+para comprobar el anuncio, la consola del panel y el retorno a TCP.
 
 ## Panel local de administración
 
@@ -141,6 +208,106 @@ La página presenta un formulario de usuario y contraseña. Después del login, 
 
 La interfaz incluye resumen de tráfico de 12 minutos, estados HTTP, solicitudes totales/activas, latencia media y p95, rutas más consultadas, tabla filtrable de rutas y logs buscables. En **Rendimiento** muestra cada cinco segundos CPU lógicas, `GOMAXPROCS`, goroutines, heap, actividad del GC y límites del servidor HTTP usando el runtime estándar de Go. La memoria corresponde al proceso/runtime; no representa la RAM total del host ni el consumo porcentual de CPU. En Rutas se puede filtrar por grupo, abrir una ruta para consultar sus políticas y revisar solicitudes recientes por status, latencia, IP, URL saneada y Request ID. La página determina el estado de la cookie al servir el HTML; solo una sesión válida abre la conexión SSE. Esa única conexión entrega instantánea y actualizaciones; cambiar filtros o abrir detalles no genera peticiones adicionales. Conserva hasta 5000 solicitudes recientes del búfer configurado por `MaxMetricSamples`. Las rutas del panel se excluyen del access log y de las métricas de la API.
 
+La tabla y el detalle muestran por separado el acceso, los roles obligatorios,
+los grupos de roles donde basta uno y los permisos requeridos. El filtro de
+texto admite nombres de roles y permisos. Las reglas se configuran al registrar
+las rutas. Los clientes SSE de un mismo panel comparten las muestras del runtime
+durante cinco segundos, sin un recolector en segundo plano.
+
 Las sugerencias son señales para investigar, no cambios automáticos: aparecen ante varios `5xx`, latencia p95 alta con muestra suficiente, proporción elevada de `4xx` o volumen sostenido por método. El texto propone qué revisar en lecturas (`GET`), escrituras (`POST`/`PUT`/`PATCH`) y borrados (`DELETE`), incluyendo `RateLimit`, `MaxConcurrent` y `QueueLimit` cuando hay volumen alto. Las cifras de método usan las muestras recientes que quepan en `MaxMetricSamples`; bajo tráfico extremo esa retención puede cubrir menos de cinco minutos.
 
 `LogFilePath` habilita persistencia local con rotación (10 MiB y cinco archivos por defecto). Al reiniciar, las líneas rotadas y actuales se cargan en el búfer reciente. Protege el archivo y las credenciales con permisos adecuados; en despliegues con varias instancias usa almacenamiento compartido externo. El panel comparte el host del API; para mantenerlo local, enlaza el listener a `127.0.0.1`.
+
+### Migración a tipos nativos
+
+`Context.Request` es un `*engine.Request` y su cuerpo es un `[]byte`.
+`Context.Writer` implementa `goxis.ResponseWriter`, con cabeceras
+`engine.Header` y errores devueltos por `WriteHeader` y `Flush`.
+Los helpers `JSON`, `Text` y `RequestID` siguen disponibles.
+
+Usa `NewNativeServer` en lugar de `NewHTTPServer` o `RunHandler`.
+`Dispatch` permite ejecutar la cadena con una solicitud y respuesta nativas.
+Registra wrappers de transporte con `RegisterTransportMiddleware` usando
+`goxis.Middleware`. CORS y OriginGuard conservan la sintaxis de registro en App.
+
+El panel conserva cookies y SSE. Las conexiones SSE quedan sujetas al tiempo
+del handler y al límite de respuesta del motor, y el navegador puede reconectarse.
+
+### Handlers tipados
+
+```go
+type CreateUser struct {
+    Name string `json:"name"`
+}
+
+func (in CreateUser) Validate() error {
+    if strings.TrimSpace(in.Name) == "" {
+        return errors.New("name is required")
+    }
+    return nil
+}
+
+type UserResponse struct {
+    Name string `json:"name"`
+}
+
+// api es un *goxis.Group. El compilador infiere los tipos.
+err := goxis.Post(api, "/users", func(ctx *goxis.Context, in CreateUser) (UserResponse, error) {
+    return UserResponse{Name: in.Name}, nil
+})
+```
+
+`Post` responde 201 y `Get` responde 200 por defecto. Devuelve
+`goxis.NoContent{}` para responder 204. Para otros métodos, estados de éxito
+o políticas como `Protected`, `Roles` y `RateLimit`, usa
+`goxis.RegisterTyped(api, goxis.Route{...}, status, handler)` y deja
+`Route.Handler` vacío. Usa `goxis.NoInput` como entrada para rutas sin cuerpo.
+
+El cuerpo requiere `application/json` o `application/*+json`. Goxis rechaza
+un cuerpo vacío, JSON inválido, `null`, campos desconocidos en structs y
+documentos adicionales. Si la entrada implementa `Validate() error`, se
+ejecuta antes del handler. Las reglas de negocio se definen en ese método.
+Los errores de entrada usan el envelope JSON de Goxis con 400 o 415.
+Los errores del handler siguen la traducción habitual. Usa `ctx.Param`,
+`ctx.Query` y `ctx.Request.Context()` para parámetros y cancelación.
+
+### OpenAPI automático
+
+Cada aplicación publica **OpenAPI 3.2.1** en `GET /openapi.json`.
+Las rutas tipadas documentan su cuerpo JSON, respuesta de éxito, parámetros
+del patrón y errores conocidos del framework. Las rutas sin tipos aparecen
+con una respuesta genérica. El documento se genera a partir del registro
+actual. Usa `app.OpenAPI()` para obtenerlo en Go o `goxis.WithoutOpenAPI()`
+para desactivar el endpoint público y liberar su ruta.
+
+Si un handler lee parámetros con `ctx.Query`, documéntalos pasando
+`goxis.QueryParameter{Name: "limit", Kind: "integer"}` como argumento
+opcional a `Get`, `Post` o `RegisterTyped`. Esta declaración no cambia
+la lectura ni la validación del parámetro.
+
+Los esquemas reflejan los tipos y etiquetas JSON. Las reglas de
+`Validate()`, los formatos de serializadores personalizados y los campos
+promovidos por structs embebidos no se infieren. Aplica la política de
+exposición de tu servicio al documento, que incluye rutas protegidas.
+
+### Consola de documentación
+
+Abre `/docs` para explorar el contrato OpenAPI por ruta y método. Selecciona
+una operación para editar parámetros, enviar JSON, ver un ejemplo cURL y
+consultar el resultado. La consola genera ejemplos ilustrativos a partir de
+los esquemas. Ajusta los valores a las reglas de tu API antes de enviar.
+Las solicitudes se ejecutan contra la aplicación actual y pueden modificar
+datos. Para rutas protegidas, introduce el token Bearer en el formulario.
+El ejemplo cURL muestra un marcador en lugar del token ingresado.
+
+El panel administrativo opcional muestra un ejemplo cURL dentro del detalle
+de cada ruta en Rutas registradas. Los ejemplos salen del registro nativo y
+funcionan con OpenAPI desactivado. La consola pública sigue disponible por separado. `goxis.WithoutOpenAPI()` desactiva ambos endpoints
+públicos de documentación, `/openapi.json` y `/docs`.
+
+En el panel, selecciona una ruta y abre su formulario **Probar ruta**. Puedes
+editar los parámetros de ruta y consulta, pegar un token Bearer si hace falta
+y ajustar el cuerpo JSON. El resultado muestra el estado HTTP, el tiempo hasta
+recibir cabeceras y una vista previa de hasta 64 KiB. El navegador cancela la
+espera después de 10 segundos. El formulario utiliza las rutas registradas
+de Goxis y está disponible con OpenAPI desactivado.

@@ -56,3 +56,7 @@ El panel se limita a loopback y queda en `http://127.0.0.1:8080/_goxis/admin`. I
 El demo deja `SecureCookie` desactivado para funcionar por HTTP en loopback. Si lo sirves detrás de un reverse proxy que termina TLS, establece `GOXIS_ADMIN_SECURE_COOKIE=true`; en HTTPS directo Goxis marca la cookie `Secure` automáticamente.
 
 Los logs se escriben en `logs/goxis-appdemo.log` y se conservan al reiniciar. La rotación mantiene cinco archivos de hasta 10 MiB cada uno. El panel también carga las líneas recientes de esos archivos al iniciar.
+
+El demo inicia por HTTP/1.1 sobre TCP. Para probar el panel sobre HTTP/3,
+usa la [configuración HTTPS y QUIC de la aplicación](../../app/README.md#https-sobre-tcp-y-http3-sobre-udp)
+y sigue la [verificación en navegador](../../engine/README.md#verificación-en-navegador).

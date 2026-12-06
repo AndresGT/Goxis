@@ -364,3 +364,91 @@ Referencias: [RFC 7516 (JWE)](https://www.rfc-editor.org/rfc/rfc7516.html), [RFC
 # Sesiones
 
 Además de access/refresh tokens, Goxis proporciona `SessionManager` para sesiones revocables, límites concurrentes e inactividad. Consulta [SESSIONS.md](SESSIONS.md) para el flujo y la interfaz `SessionStore`.
+
+## Garantías atómicas de sesiones
+
+`SessionStore` conserva su contrato existente. La extensión opcional
+`AtomicSessionStore` permite crear con límite, validar/actualizar actividad y
+revocar una sesión o todas las de un usuario como operaciones linealizables.
+`SessionManager` utiliza esta extensión automáticamente cuando está disponible.
+Una validación concurrente puede terminar antes de una revocación, pero nunca
+puede deshacerla; revocar no cancela handlers que ya habían sido autenticados.
+Una creación que se ordena después de la revocación global puede abrir una nueva
+sesión: la revocación no bloquea futuros inicios de sesión.
+
+```go
+sessions := token.NewSessionManager(token.SessionConfig{
+    Store: token.NewMemorySessionStore(),
+    RequireAtomicStore: true,
+    MaxConcurrentSessions: 3,
+})
+scope := sessions.Atomicity() // SessionAtomicityInstance
+_ = scope
+```
+
+`Atomicity()` distingue `SessionAtomicityNone`, `SessionAtomicityInstance` y
+`SessionAtomicityShared`. **MemorySessionStore solo coordina llamadas que
+comparten su propia instancia**, incluso si hay varios managers; no comparte
+estado ni garantías entre procesos o instancias de memoria diferentes.
+`RequireAtomicStore` exige el contrato atómico, no persistencia ni alcance
+compartido. Una aplicación distribuida debe comprobar además
+`Atomicity() == SessionAtomicityShared` antes de atender tráfico.
+
+Los stores antiguos siguen funcionando con `RequireAtomicStore: false`, pero
+reportan `SessionAtomicityNone`: su secuencia de lectura/guardado no garantiza
+límites ni revocación bajo concurrencia. Con modo estricto, crear, validar,
+revocar y limpiar devuelven `ErrAtomicSessionStoreRequired` **antes de invocar
+cualquier método del store antiguo**. Las consultas de solo lectura permanecen
+disponibles. `InitSession` también rechaza esta configuración sin sustituir el
+manager global; `NewSessionManager` conserva su firma y rechaza al operar.
+
+Para implementar la extensión en un backend externo:
+
+- Serializa creación y revocación global por usuario, incluso cuando no existen
+  filas de sesiones. Usa bloqueos/transacciones compartidos o scripts atómicos;
+  un mutex de Go solo permite declarar alcance por instancia.
+- Aplica límite e inserción en una operación indivisible; revoca primero las
+  sesiones activas más antiguas. Usa una política de límite consistente entre
+  los managers que comparten el usuario.
+- Valida el estado vigente y actualiza solo actividad sin sobrescribir una
+  revocación. Serializa estas operaciones con ambas formas de revocación.
+- No expongas referencias mutables al estado interno; la capacidad declarada
+  debe ser estable y cubrir las cuatro operaciones del contrato.
+
+El manager no puede auditar implementaciones externas: `Shared` es una promesa
+del backend que debe respaldarse con pruebas entre conexiones/procesos.
+Esta fase no incorpora backends nuevos de sesiones. SQLStore y RedisStore son
+stores de **refresh**, no implementaciones de SessionStore.
+
+`Save` conserva su semántica de reemplazo por compatibilidad. No mezcles
+lecturas y `Save` manuales con el ciclo atómico del manager: un llamador que
+escriba estado obsoleto puede sobrescribir una revocación. En memoria, `Save`
+guarda ahora una copia defensiva; cambiar el objeto original ya no altera el
+store. Los límites concurrentes negativos se rechazan al crear sin escribir.
+La sustitución del manager global está sincronizada; reemplazarlo por uno con
+otro store no migra ni revoca las sesiones del store anterior.
+
+### Rotación SQL y aislamiento
+
+`SQLStore.Rotate` lee el refresh con `SELECT ... FOR UPDATE`. El bloqueo vive
+en el servidor SQL y coordina conexiones y procesos que usan la misma tabla.
+Una segunda rotación del mismo identificador observa el consumo y revoca su
+familia. `RotationReuseDetected` solo se devuelve si `Commit` confirma esa
+revocación; errores de actualización o commit devuelven rechazo y error.
+El rollback diferido no deshace un commit completado. Un error de commit puede
+ser ambiguo: no debe comunicarse revocación confirmada cuando se recibe error.
+
+Usa tablas InnoDB en MySQL. La operación conserva el aislamiento configurado
+por la conexión: PostgreSQL con READ COMMITTED y MySQL con READ COMMITTED,
+REPEATABLE READ o SERIALIZABLE usan lecturas bloqueantes. PostgreSQL con
+REPEATABLE READ/SERIALIZABLE puede devolver SQLSTATE 40001 ante contención;
+el llamador debe gestionar el error y, si reintenta, repetir la operación
+completa. No se ocultan errores ni se hacen reintentos automáticos.
+
+El bloqueo se toma por token, no por familia. Esta corrección cubre la
+reutilización concurrente del **mismo** refresh; no añade serialización familiar
+para rotaciones de distintos descendientes simultáneas con revocaciones. Los
+access tokens ya emitidos mantienen su expiración habitual.
+
+Las integraciones reales y sus dependencias están aisladas en
+[`integration`](integration/README.md); no añaden drivers al módulo principal.

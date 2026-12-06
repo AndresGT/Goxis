@@ -2,7 +2,7 @@
 
 <p align="center"><img src="assets/brand/goxis-logo.jpeg" alt="Logo de Goxis" width="420"></p>
 
-**Goxis** es la capa HTTP y de seguridad de la plataforma. Define su propia API de aplicación, rutas, grupos, contexto, middleware, políticas de acceso y colas por ruta. Usa `net/http` de Go como transporte; no depende de Gin ni Fiber.
+**Goxis** es la capa HTTP y de seguridad de la plataforma. Define su propia API de aplicación, rutas, grupos, contexto, middleware, políticas de acceso y colas por ruta. `app.Run` sirve HTTP/1.1 con el motor nativo de Goxis. Los handlers, el middleware y el panel usan los tipos nativos.
 
 > Goxis está listo para iniciar pruebas de integración en una aplicación piloto. La API y los módulos de seguridad siguen evolucionando; revisa las limitaciones de esta guía antes de usarlo en producción.
 
@@ -13,6 +13,7 @@
 - [Rutas, grupos y límites](#rutas-grupos-y-límites)
 - [Middleware, CORS y autorización](#middleware-cors-y-autorización)
 - [Seguridad y tokens](#seguridad-y-tokens)
+- [HTTP/1.1 y HTTP/3](#http11-y-http3)
 - [Panel administrativo](#panel-administrativo)
 - [Estructura y ejemplos](#estructura-y-ejemplos)
 - [Verificación y preparación](#verificación-y-preparación)
@@ -38,7 +39,7 @@ package main
 
 import (
     "log"
-    "net/http"
+    "github.com/AndresGT/Goxis/engine"
 
     goxis "github.com/AndresGT/Goxis/app"
 )
@@ -52,7 +53,7 @@ func main() {
             Method: goxis.GET,
             Path:   "/health",
             Handler: func(ctx *goxis.Context) error {
-                return ctx.JSON(http.StatusOK, map[string]string{"status": "ok"})
+                return ctx.JSON(engine.StatusOK, map[string]string{"status": "ok"})
             },
         },
     })
@@ -124,6 +125,18 @@ Goxis implementa su formato de token con primitivas criptográficas estándar; n
 - [Crypto](security/crypto/README.md)
 - [Auditoría](security/audit/README.md)
 - [Políticas y niveles](security/README.md)
+
+## HTTP/1.1 y HTTP/3
+
+`app.Run` sirve HTTP/1.1 sobre TCP. Para HTTPS, usa `NewNativeServer` y
+`ServeTLS`. HTTP/3 experimental se activa por separado con `RunHTTP3` sobre
+QUIC y UDP. `WithHTTP3Advertisement(puertoUDP)` permite descubrir HTTP/3
+desde HTTPS sobre TCP mediante `Alt-Svc`. Ambos listeners sirven las mismas
+rutas y el mismo panel cuando comparten la instancia de aplicación.
+
+En Zen 1.25b se verificó el descubrimiento automático, el panel por HTTP/3 y
+el retorno a HTTP/1.1 al retirar UDP. Consulta la [configuración de la aplicación](app/README.md#https-sobre-tcp-y-http3-sobre-udp)
+y la [prueba en navegador](engine/README.md#verificación-en-navegador).
 
 ## Panel administrativo
 

@@ -3,6 +3,7 @@ package goxis_test
 import (
 	"encoding/hex"
 	"encoding/json"
+	"github.com/AndresGT/Goxis/internal/apptest"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -32,7 +33,7 @@ func TestStaticRouteWinsAndEquivalentPatternsAreRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/users/me", nil))
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/users/me", nil))
 	if w.Code != 200 || w.Body.String() != "static" {
 		t.Fatalf("got %d %q", w.Code, w.Body.String())
 	}
@@ -58,7 +59,7 @@ func TestRequestIDIsGeneratedReturnedAndAvailableToHandler(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "/trace", nil)
 		request.Header.Set(goxis.RequestIDHeader, "client-supplied-id")
 		response := httptest.NewRecorder()
-		app.ServeHTTP(response, request)
+		apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, request)
 		requestID := response.Header().Get(goxis.RequestIDHeader)
 		decoded, err := hex.DecodeString(requestID)
 		if err != nil || len(decoded) != 16 {
@@ -89,7 +90,7 @@ func TestProtectedRouteRejectsInvalidTokenBeforeHandler(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/private", nil)
 	r.Header.Set("Authorization", "Bearer invalid")
-	app.ServeHTTP(w, r)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized || called {
 		t.Fatalf("status=%d handler_called=%v", w.Code, called)
 	}
@@ -106,7 +107,7 @@ func TestRequireAuthReturnsSentinelForCentralJSONTranslation(t *testing.T) {
 		t.Fatal(err)
 	}
 	response := httptest.NewRecorder()
-	app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/private", nil))
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/private", nil))
 	assertJSONError(t, response, http.StatusUnauthorized, "unauthorized")
 }
 
@@ -127,17 +128,17 @@ func TestCoreRouteErrorsUseOneJSONEnvelope(t *testing.T) {
 		{http.MethodPost, "/limited", http.StatusMethodNotAllowed, "method_not_allowed"},
 	} {
 		response := httptest.NewRecorder()
-		app.ServeHTTP(response, httptest.NewRequest(check.method, check.path, nil))
+		apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, httptest.NewRequest(check.method, check.path, nil))
 		assertJSONError(t, response, check.status, check.code)
 	}
 	request := httptest.NewRequest(http.MethodGet, "/limited", nil)
 	request.RemoteAddr = "192.0.2.77:1000"
 	first := httptest.NewRecorder()
-	app.ServeHTTP(first, request)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(first, request)
 	second := httptest.NewRecorder()
 	request = httptest.NewRequest(http.MethodGet, "/limited", nil)
 	request.RemoteAddr = "192.0.2.77:1000"
-	app.ServeHTTP(second, request)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(second, request)
 	assertJSONError(t, second, http.StatusTooManyRequests, "rate_limit_exceeded")
 }
 
@@ -167,7 +168,7 @@ func TestProtectedRouteRejectsValidTokenWithoutRequiredRole(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/admin", nil)
 	r.Header.Set("Authorization", "Bearer valid-viewer-token")
-	app.ServeHTTP(w, r)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden || called {
 		t.Fatalf("status=%d handler_called=%v", w.Code, called)
 	}
@@ -184,7 +185,7 @@ func TestProtectedRouteAcceptsRequiredRole(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/admin", nil)
 	r.Header.Set("Authorization", "Bearer valid-admin-token")
-	app.ServeHTTP(w, r)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(w, r)
 	if w.Code != http.StatusOK || w.Body.String() != "ok" {
 		t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
 	}
@@ -219,7 +220,7 @@ func TestRateLimitSeparatesUsersAcrossIPsAndNAT(t *testing.T) {
 		req.RemoteAddr = remoteAddr
 		req.Header.Set("Authorization", "Bearer "+tokenValue)
 		response := httptest.NewRecorder()
-		app.ServeHTTP(response, req)
+		apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, req)
 		return response
 	}
 
@@ -254,7 +255,7 @@ func TestRateLimitFallsBackToIPWithoutVerifiedIdentity(t *testing.T) {
 		req.RemoteAddr = "192.0.2.55:1000"
 		req.Header.Set("Authorization", "Bearer invalid-token")
 		response := httptest.NewRecorder()
-		app.ServeHTTP(response, req)
+		apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, req)
 		want := http.StatusOK
 		if i == 1 {
 			want = http.StatusTooManyRequests
@@ -289,7 +290,7 @@ func TestPublicRateLimitUsesTokenIdentityWhenValid(t *testing.T) {
 		req.RemoteAddr = remoteAddr
 		req.Header.Set("Authorization", "Bearer "+aliceToken)
 		response := httptest.NewRecorder()
-		app.ServeHTTP(response, req)
+		apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, req)
 		want := http.StatusOK
 		if i == 1 {
 			want = http.StatusTooManyRequests

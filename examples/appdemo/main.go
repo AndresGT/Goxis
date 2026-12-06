@@ -28,12 +28,12 @@ func main() {
 	fmt.Println("Prueba: GET /api/public, /api/public/private, /api/public/member y /api/public/admin")
 	fmt.Println("Verificaciones del piloto: examples/appdemo/smoke-check.ps1 (PowerShell)")
 
-	server, err := app.NewHTTPServer(addr, app)
+	server, err := app.NewNativeServer()
 	if err != nil {
 		_ = app.Close()
 		log.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", server.Addr)
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		_ = app.Close()
 		log.Fatal(err)

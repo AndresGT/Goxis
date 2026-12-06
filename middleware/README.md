@@ -165,3 +165,16 @@ Para una allowlist más estrecha por ambiente, define solamente los orígenes re
 `RateLimit` permite ese número de solicitudes por identidad cada minuto y por ruta. Con `middleware.RBAC`, Goxis valida el access token antes de limitar y usa el `UserID` autenticado (`sub` del token); usuarios distintos detrás de una misma IP tienen contadores separados, y el mismo usuario mantiene su contador aunque cambie de IP. Sin una identidad verificada se usa `RemoteAddr`. Un authorizer personalizado debe implementar también `goxis.IdentityAuthenticator` y llamar `ctx.SetAuthenticatedIdentity(userID)` después de validar credenciales. El almacenamiento sigue siendo en memoria, por instancia; no confíes en `X-Forwarded-For` salvo que configures explícitamente un proxy confiable.
 
 `MaxConcurrent` limita cuántos handlers de una ruta se ejecutan al mismo tiempo. `QueueLimit` fija cuántas solicitudes adicionales pueden esperar; al llenarse la capacidad disponible, Goxis responde `503`. Una solicitud que cancela su contexto mientras espera sale de la cola. Ambos valores son por ruta y proceso; cero significa sin límite/concurrencia ilimitada para `MaxConcurrent`, y sin espera adicional para `QueueLimit`.
+
+### Claves de identidad reservadas
+
+`RequireAuth` y `RBAC` no copian desde `Claims.CustomData` las claves
+`goxis.user_id`, `goxis.user_claims`, `user_id` y `user_claims`: el contexto
+conserva siempre los valores derivados de los claims validados. Los demás
+campos personalizados mantienen su comportamiento. Los datos originales,
+incluidas las claves reservadas, siguen disponibles en `Claims.CustomData`;
+no deben utilizarse como identidad verificada.
+
+La revisión de las claves internas actuales no encontró otras claves de
+identidad en el mapa de `Context`. El request ID se almacena en el contexto
+estándar de la solicitud mediante una clave privada, fuera de este mapa.

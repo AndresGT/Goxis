@@ -1,6 +1,7 @@
 package middleware_test
 
 import (
+	"github.com/AndresGT/Goxis/internal/apptest"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -28,7 +29,7 @@ func TestOriginGuardIsOptIn(t *testing.T) {
 			request.Header.Set("Origin", origin)
 		}
 		response := httptest.NewRecorder()
-		plain.ServeHTTP(response, request)
+		apptest.Handler(plain.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, request)
 		if response.Code != http.StatusOK {
 			t.Fatalf("without OriginGuard origin=%q status=%d", origin, response.Code)
 		}
@@ -42,7 +43,7 @@ func TestOriginGuardIsOptIn(t *testing.T) {
 			request.Header.Set("Origin", origin)
 		}
 		response := httptest.NewRecorder()
-		guarded.ServeHTTP(response, request)
+		apptest.Handler(guarded.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, request)
 		if response.Code != http.StatusForbidden {
 			t.Fatalf("with OriginGuard origin=%q status=%d want=%d", origin, response.Code, http.StatusForbidden)
 		}
@@ -50,7 +51,7 @@ func TestOriginGuardIsOptIn(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/resource", nil)
 	request.Header.Set("Origin", "https://frontend.example")
 	response := httptest.NewRecorder()
-	guarded.ServeHTTP(response, request)
+	apptest.Handler(guarded.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("allowed origin status=%d", response.Code)
 	}
@@ -76,7 +77,7 @@ func TestCORSAllowsCredentialedRequestsOnlyForConfiguredOrigin(t *testing.T) {
 	preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
 	preflight.Header.Set("Access-Control-Request-Headers", "Content-Type")
 	response := httptest.NewRecorder()
-	app.ServeHTTP(response, preflight)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, preflight)
 	if response.Code != http.StatusNoContent || response.Header().Get("Access-Control-Allow-Credentials") != "true" || response.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3030" {
 		t.Fatalf("credentialed preflight status=%d headers=%v", response.Code, response.Header())
 	}
@@ -84,7 +85,7 @@ func TestCORSAllowsCredentialedRequestsOnlyForConfiguredOrigin(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/resource", nil)
 	request.Header.Set("Origin", "http://untrusted.example")
 	response = httptest.NewRecorder()
-	app.ServeHTTP(response, request)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) goxis.ResponseWriter { return w }).ServeHTTP(response, request)
 	if response.Code != http.StatusOK || response.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatalf("regular disallowed-origin request should reach route without CORS grant: status=%d headers=%v", response.Code, response.Header())
 	}

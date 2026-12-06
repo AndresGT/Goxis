@@ -112,6 +112,10 @@ func setClaims(ctx *goxis.Context, claims token.Claims) {
 	ctx.Set("user_id", claims.UserID)
 	ctx.SetAuthenticatedIdentity(claims.UserID)
 	for key, value := range claims.CustomData {
+		switch key {
+		case ClaimsContextKey, UserIDContextKey, "user_claims", "user_id":
+			continue
+		}
 		ctx.Set(key, value)
 	}
 }

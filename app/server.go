@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"time"
 
+	"github.com/AndresGT/Goxis/engine"
 	goxislog "github.com/AndresGT/Goxis/log"
 )
 
@@ -38,8 +38,7 @@ func (config HTTPServerConfig) validate() error {
 	return nil
 }
 
-// WithHTTPServerConfig sets the listener limits applied by Run, RunHandler and
-// NewHTTPServer. Zero disables a timeout/header limit when explicitly set.
+// WithHTTPServerConfig configures native listener limits. Zero uses engine defaults.
 func WithHTTPServerConfig(config HTTPServerConfig) Option {
 	return func(app *App) {
 		if err := config.validate(); err != nil {
@@ -54,42 +53,9 @@ func WithHTTPServerConfig(config HTTPServerConfig) Option {
 	}
 }
 
-// NewHTTPServer creates a configured server that the application can start in
-// its own goroutine and stop with Shutdown for graceful termination. Zero
-// timeout values disable that timeout; MaxHeaderBytes zero uses net/http's default.
-func (app *App) NewHTTPServer(addr string, handler http.Handler) (*http.Server, error) {
-	if handler == nil {
-		handler = app
-	}
-	app.mu.RLock()
-	defer app.mu.RUnlock()
-	if app.startupErr != nil {
-		return nil, fmt.Errorf("goxis: application configuration failed: %w", app.startupErr)
-	}
-	cfg := app.serverConfig
-	return &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
-		ReadTimeout:       cfg.ReadTimeout,
-		WriteTimeout:      cfg.WriteTimeout,
-		IdleTimeout:       cfg.IdleTimeout,
-		MaxHeaderBytes:    cfg.MaxHeaderBytes,
-	}, nil
-}
-
 // Run starts the application's HTTP server at addr.
 func (app *App) Run(addr string) error {
-	return app.RunHandler(addr, app)
-}
-
-// RunHandler starts the application server with an outer HTTP handler, such
-// as middleware.CORS(config)(app).
-func (app *App) RunHandler(addr string, handler http.Handler) error {
-	if handler == nil {
-		handler = app
-	}
-	server, err := app.NewHTTPServer(addr, handler)
+	server, err := app.NewNativeServer()
 	if err != nil {
 		return err
 	}
@@ -97,13 +63,9 @@ func (app *App) RunHandler(addr string, handler http.Handler) error {
 	if err != nil {
 		return err
 	}
-
-	app.mu.RLock()
-	routeCount := len(app.routes)
-	app.mu.RUnlock()
-	goxislog.Info(fmt.Sprintf("Goxis escuchando en %s | rutas registradas: %d", listener.Addr(), routeCount))
-	err = server.Serve(listener)
-	if errors.Is(err, http.ErrServerClosed) {
+	defer server.Close()
+	goxislog.Info(fmt.Sprintf("Goxis HTTP/1.1 escuchando en %s | rutas registradas: %d", listener.Addr(), app.RouteCount()))
+	if err = server.Serve(listener); errors.Is(err, engine.ErrServerClosed) {
 		return nil
 	}
 	return err

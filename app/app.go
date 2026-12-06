@@ -3,7 +3,7 @@ package goxis
 import (
 	"encoding/json"
 	"errors"
-	"net/http"
+	"github.com/AndresGT/Goxis/engine"
 	"strings"
 	"sync"
 	"time"
@@ -11,13 +11,13 @@ import (
 
 // Common HTTP method names used when registering routes.
 const (
-	GET     = http.MethodGet
-	POST    = http.MethodPost
-	PUT     = http.MethodPut
-	PATCH   = http.MethodPatch
-	DELETE  = http.MethodDelete
-	OPTIONS = http.MethodOptions
-	HEAD    = http.MethodHead
+	GET     = "GET"
+	POST    = "POST"
+	PUT     = "PUT"
+	PATCH   = "PATCH"
+	DELETE  = "DELETE"
+	OPTIONS = "OPTIONS"
+	HEAD    = "HEAD"
 )
 
 var (
@@ -71,15 +71,17 @@ func WithAuthorizer(authorizer Authorizer) Option {
 
 // App is a Goxis application and its custom HTTP router.
 type App struct {
-	mu             sync.RWMutex
-	routes         []routeEntry
-	middleware     []Middleware
-	httpMiddleware []func(http.Handler) http.Handler
-	startupErr     error
-	authorizer     Authorizer
-	serverConfig   HTTPServerConfig
-	adminPanel     *adminPanel
-	metrics        *requestMetrics
+	openAPIDisabled bool
+	http3Port       int
+	mu              sync.RWMutex
+	routes          []routeEntry
+	middleware      []Middleware
+	httpMiddleware  []Middleware
+	startupErr      error
+	authorizer      Authorizer
+	serverConfig    HTTPServerConfig
+	adminPanel      *adminPanel
+	metrics         *requestMetrics
 }
 
 // New creates an application.
@@ -125,9 +127,9 @@ func (app *App) Use(middleware ...Middleware) {
 	app.middleware = append(app.middleware, nonNilMiddleware(middleware)...)
 }
 
-// RegisterHTTPMiddleware registers an HTTP wrapper and records configuration
+// RegisterTransportMiddleware registers an HTTP wrapper and records configuration
 // errors so Run can reject the app before opening its listener.
-func (app *App) RegisterHTTPMiddleware(middleware func(http.Handler) http.Handler, setupErr error) {
+func (app *App) RegisterTransportMiddleware(middleware Middleware, setupErr error) {
 	if middleware == nil {
 		return
 	}
@@ -150,71 +152,62 @@ func (app *App) Group(prefix string, options ...GroupOption) *Group {
 	return group
 }
 
-// ServeHTTP lets App be used as an HTTP handler while keeping routing and
-// request context APIs owned by Goxis.
-func (app *App) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	request, _ = attachRequestID(request, writer)
+// Dispatch runs the application pipeline on a native request.
+func (app *App) Dispatch(writer ResponseWriter, request *engine.Request) error {
 	started := time.Now()
-	recorder := &responseRecorder{ResponseWriter: writer}
 	app.mu.RLock()
-	metrics := app.metrics
-	admin := app.adminPanel
+	metrics, admin := app.metrics, app.adminPanel
+	middleware := append([]Middleware(nil), app.httpMiddleware...)
 	app.mu.RUnlock()
-	isAdminRequest := admin != nil && admin.matches(request.URL.Path)
-	if isAdminRequest {
-		metrics = nil
-	}
-	if metrics != nil {
-		metrics.begin()
-	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			if recorder.status == 0 {
-				writeError(recorder, http.StatusInternalServerError)
+	isAdmin := admin != nil && admin.matches(request.URL.Path)
+	if !isAdmin {
+		if metrics != nil {
+			metrics.begin()
+		}
+		defer func() {
+			recovered := recover()
+			status := writer.Status()
+			if recovered != nil && !writer.Started() {
+				status = engine.StatusInternalServerError
 			}
+			elapsed := time.Since(started)
 			if metrics != nil {
-				detail := app.requestRecord(request, recorder.status, time.Since(started))
+				detail := app.requestRecord(request, status, elapsed)
 				metrics.finish(detail)
 				if admin != nil {
 					admin.publish("request", detail)
 				}
 			}
-			if !isAdminRequest {
-				logRequest(request, recorder.status, time.Since(started))
+			logRequest(request, status, elapsed)
+			if recovered != nil {
+				panic(recovered)
 			}
-			return
-		}
-		status := recorder.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		if metrics != nil {
-			detail := app.requestRecord(request, status, time.Since(started))
-			metrics.finish(detail)
-			if admin != nil {
-				admin.publish("request", detail)
+		}()
+	}
+	writer.Header().Set(RequestIDHeader, request.RequestID)
+	handler := Handler(func(ctx *Context) error {
+		path := cleanPath(ctx.Request.URL.Path)
+		if !app.openAPIDisabled && documentationPath(path) && (ctx.Request.Method == GET || ctx.Request.Method == HEAD) {
+			if path == OpenAPIPath {
+				return ctx.JSON(200, app.OpenAPI())
 			}
+			return serveDocs(ctx, path)
 		}
-		if !isAdminRequest {
-			logRequest(request, status, time.Since(started))
+		if isAdmin {
+			admin.serve(ctx.Writer, ctx.Request)
+
+		} else {
+			app.serveRoutes(ctx.Writer, ctx.Request)
 		}
-	}()
-
-	app.mu.RLock()
-	middlewares := append([]func(http.Handler) http.Handler(nil), app.httpMiddleware...)
-	app.mu.RUnlock()
-
-	var handler http.Handler = http.HandlerFunc(app.serveRoutes)
-	if admin != nil && admin.matches(request.URL.Path) {
-		handler = admin
+		return nil
+	})
+	for i := len(middleware) - 1; i >= 0; i-- {
+		handler = middleware[i](handler)
 	}
-	for i := len(middlewares) - 1; i >= 0; i-- {
-		handler = middlewares[i](handler)
-	}
-	handler.ServeHTTP(recorder, request)
+	return handler(newContext(writer, request, nil))
 }
 
-func (app *App) serveRoutes(writer http.ResponseWriter, request *http.Request) {
+func (app *App) serveRoutes(writer ResponseWriter, request *engine.Request) {
 	path := cleanPath(request.URL.Path)
 	app.mu.RLock()
 	entry, params, pathFound := app.findRoute(path, request.Method)
@@ -228,12 +221,12 @@ func (app *App) serveRoutes(writer http.ResponseWriter, request *http.Request) {
 	app.mu.RUnlock()
 
 	if !pathFound {
-		writeError(writer, http.StatusNotFound)
+		writeError(writer, engine.StatusNotFound)
 		return
 	}
 	if entry == nil {
 		writer.Header().Set("Allow", allow)
-		writeError(writer, http.StatusMethodNotAllowed)
+		writeError(writer, engine.StatusMethodNotAllowed)
 		return
 	}
 
@@ -339,7 +332,7 @@ func (app *App) findRoute(path, method string) (*routeEntry, map[string]string, 
 			continue
 		}
 		pathFound = true
-		if app.routes[i].method == method || (method == http.MethodHead && app.routes[i].method == http.MethodGet) {
+		if app.routes[i].method == method || (method == "HEAD" && app.routes[i].method == "GET") {
 			if best == nil || routeMoreSpecific(app.routes[i].path, best.path) {
 				best, bestParams = &app.routes[i], params
 			}
@@ -372,47 +365,47 @@ func allowedMethods(routes []routeEntry, path string) string {
 	return strings.Join(methods, ", ")
 }
 
-func writeError(writer http.ResponseWriter, status int) {
+func writeError(writer ResponseWriter, status int) {
 	code := "internal_server_error"
 	switch status {
-	case http.StatusBadRequest:
+	case engine.StatusBadRequest:
 		code = "bad_request"
-	case http.StatusUnauthorized:
+	case engine.StatusUnauthorized:
 		code = "unauthorized"
-	case http.StatusForbidden:
+	case engine.StatusForbidden:
 		code = "forbidden"
-	case http.StatusNotFound:
+	case engine.StatusNotFound:
 		code = "not_found"
-	case http.StatusMethodNotAllowed:
+	case engine.StatusMethodNotAllowed:
 		code = "method_not_allowed"
-	case http.StatusTooManyRequests:
+	case 429:
 		code = "rate_limit_exceeded"
-	case http.StatusServiceUnavailable:
+	case engine.StatusServiceUnavailable:
 		code = "service_unavailable"
 	}
 	writeJSONError(writer, status, code)
 }
 
-func writeAppError(writer http.ResponseWriter, err error) {
-	status, code := http.StatusInternalServerError, "internal_server_error"
+func writeAppError(writer ResponseWriter, err error) {
+	status, code := engine.StatusInternalServerError, "internal_server_error"
 	switch {
 	case errors.Is(err, ErrUnauthenticated):
-		status, code = http.StatusUnauthorized, "unauthorized"
+		status, code = engine.StatusUnauthorized, "unauthorized"
 	case errors.Is(err, ErrForbidden):
-		status, code = http.StatusForbidden, "forbidden"
+		status, code = engine.StatusForbidden, "forbidden"
 	case errors.Is(err, ErrNotFound):
-		status, code = http.StatusNotFound, "not_found"
+		status, code = engine.StatusNotFound, "not_found"
 	case errors.Is(err, ErrMethodNotAllowed):
-		status, code = http.StatusMethodNotAllowed, "method_not_allowed"
+		status, code = engine.StatusMethodNotAllowed, "method_not_allowed"
 	case errors.Is(err, ErrRateLimitExceeded):
-		status, code = http.StatusTooManyRequests, "rate_limit_exceeded"
+		status, code = 429, "rate_limit_exceeded"
 	case errors.Is(err, ErrQueueFull):
-		status, code = http.StatusServiceUnavailable, "service_unavailable"
+		status, code = engine.StatusServiceUnavailable, "service_unavailable"
 	}
 	writeJSONError(writer, status, code)
 }
 
-func writeJSONError(writer http.ResponseWriter, status int, code string) {
+func writeJSONError(writer ResponseWriter, status int, code string) {
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.Header().Set("X-Content-Type-Options", "nosniff")
 	writer.WriteHeader(status)

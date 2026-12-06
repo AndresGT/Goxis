@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/AndresGT/Goxis/internal/apptest"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,7 +37,7 @@ func adminPanelCookie(t *testing.T, app *App) *http.Cookie {
 	request := httptest.NewRequest(http.MethodPost, defaultAdminPanelPath+"/login", strings.NewReader(`{"username":"admin","password":"admin"}`))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
-	app.ServeHTTP(response, request)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("admin login status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -56,7 +58,7 @@ func TestAdminPanelRunsOnAppAndProtectsData(t *testing.T) {
 	}
 
 	page := httptest.NewRecorder()
-	app.ServeHTTP(page, httptest.NewRequest(http.MethodGet, defaultAdminPanelPath, nil))
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(page, httptest.NewRequest(http.MethodGet, defaultAdminPanelPath, nil))
 	if page.Code != http.StatusOK || page.Header().Get("Content-Type") != "text/html; charset=utf-8" {
 		t.Fatalf("dashboard response: %d %q", page.Code, page.Header().Get("Content-Type"))
 	}
@@ -71,7 +73,7 @@ func TestAdminPanelRunsOnAppAndProtectsData(t *testing.T) {
 			request.AddCookie(cookie)
 		}
 		response := httptest.NewRecorder()
-		app.ServeHTTP(response, request)
+		apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(response, request)
 		if response.Code != test.want {
 			t.Errorf("authenticated=%v status=%d want=%d", test.auth, response.Code, test.want)
 		}
@@ -91,7 +93,7 @@ func TestAdminPanelRunsOnAppAndProtectsData(t *testing.T) {
 	adminLogs := httptest.NewRequest(http.MethodGet, defaultAdminPanelPath+"/api/logs", nil)
 	adminLogs.AddCookie(cookie)
 	logsResponse := httptest.NewRecorder()
-	app.ServeHTTP(logsResponse, adminLogs)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(logsResponse, adminLogs)
 	if logsResponse.Code != http.StatusOK {
 		t.Fatalf("logs status=%d", logsResponse.Code)
 	}
@@ -111,7 +113,7 @@ func TestAdminPanelWithoutSessionRejectsData(t *testing.T) {
 	defer app.Close()
 	req := httptest.NewRequest(http.MethodGet, defaultAdminPanelPath+"/api/logs", nil)
 	res := httptest.NewRecorder()
-	app.ServeHTTP(res, req)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(res, req)
 	if res.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d want=%d", res.Code, http.StatusUnauthorized)
 	}
@@ -132,7 +134,7 @@ func TestAdminPanelRestoresPersistentLogsAfterRestart(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, defaultAdminPanelPath+"/api/logs", nil)
 	request.AddCookie(adminPanelCookie(t, second))
 	response := httptest.NewRecorder()
-	second.ServeHTTP(response, request)
+	apptest.Handler(second.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(response, request)
 	var payload struct {
 		Logs []string `json:"logs"`
 	}
@@ -155,12 +157,12 @@ func TestAdminPanelMetricsSummarizeRequests(t *testing.T) {
 
 	for _, path := range []string{"/api/items/one", "/api/items/two", "/missing"} {
 		response := httptest.NewRecorder()
-		app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 	}
 	request := httptest.NewRequest(http.MethodGet, defaultAdminPanelPath+"/api/metrics", nil)
 	request.AddCookie(adminPanelCookie(t, app))
 	response := httptest.NewRecorder()
-	app.ServeHTTP(response, request)
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
 	}
@@ -217,11 +219,21 @@ func TestAdminPanelSSEStreamsRequestUpdates(t *testing.T) {
 	if err := app.Group("/api").RegisterRoutes([]Route{{Method: GET, Path: "/items", Handler: func(ctx *Context) error { return ctx.Text(http.StatusOK, "ok") }}}); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(app)
+	server, err := app.NewNativeServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
 	defer server.Close()
+	go func() { _ = server.Serve(listener) }()
+	baseURL := "http://" + listener.Addr().String()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+defaultAdminPanelPath+"/api/events", nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+defaultAdminPanelPath+"/api/events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +254,7 @@ func TestAdminPanelSSEStreamsRequestUpdates(t *testing.T) {
 		}
 	}
 
-	request, _ = http.NewRequest(http.MethodGet, server.URL+"/api/items", nil)
+	request, _ = http.NewRequest(http.MethodGet, baseURL+"/api/items", nil)
 	clientResponse, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -269,5 +281,43 @@ func readAdminSSEEvent(t *testing.T, reader *bufio.Reader) string {
 			return event.String()
 		}
 		_, _ = fmt.Fprint(&event, line)
+	}
+}
+
+func TestAdminRouteExampleWithoutOpenAPI(t *testing.T) {
+	app := New(WithoutOpenAPI(), WithAdminPanel(testAdminPanelConfig(t)))
+	defer app.Close()
+	type input struct {
+		Name string `json:"name"`
+	}
+	err := RegisterTyped(app.Group("/api"), Route{Method: POST, Path: "/users/:id", Protected: true}, 201,
+		func(_ *Context, in input) (input, error) { return in, nil },
+		QueryParameter{Name: "verbose", Kind: "boolean"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(GET, defaultAdminPanelPath+"/api/routes", nil)
+	req.AddCookie(adminPanelCookie(t, app))
+	out := httptest.NewRecorder()
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(out, req)
+	var payload struct{ Routes []adminRoute }
+	if err := json.Unmarshal(out.Body.Bytes(), &payload); err != nil || out.Code != 200 || len(payload.Routes) != 1 {
+		t.Fatalf("status=%d body=%q err=%v", out.Code, out.Body.String(), err)
+	}
+	for _, want := range []string{"curl -X 'POST'", "/api/users/example?verbose=true", "Bearer <TOKEN>", `{"name":"example"}`} {
+		if !strings.Contains(payload.Routes[0].Example, want) {
+			t.Errorf("example is missing %q", want)
+		}
+	}
+	var seed input
+	if err := json.Unmarshal(payload.Routes[0].ExampleBody, &seed); err != nil || seed.Name != "example" {
+		t.Fatalf("tester seed=%q err=%v", payload.Routes[0].ExampleBody, err)
+	}
+	if params := payload.Routes[0].Query; len(params) != 1 || params[0].Name != "verbose" {
+		t.Fatalf("tester query parameters=%+v", params)
+	}
+
+	if !strings.Contains(adminPanelDocument, `id="route-example"`) {
+		t.Fatal("panel has no example container")
 	}
 }

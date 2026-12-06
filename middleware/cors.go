@@ -3,8 +3,10 @@ package middleware
 import (
 	"errors"
 	"fmt"
+	goxis "github.com/AndresGT/Goxis/app"
+	"github.com/AndresGT/Goxis/engine"
 	"net"
-	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -14,12 +16,6 @@ var ErrInvalidCORSConfig = errors.New("goxis: invalid CORS configuration")
 var ErrInvalidOriginGuardConfig = errors.New("goxis: invalid origin guard configuration")
 
 // Middleware wraps an HTTP handler with cross-origin response handling.
-type Middleware func(http.Handler) http.Handler
-
-type httpMiddlewareRegistrar interface {
-	RegisterHTTPMiddleware(func(http.Handler) http.Handler, error)
-}
-
 // CORSConfig controls which browser origins may read responses from the app.
 // Empty methods and headers use conservative defaults. Origins default to none.
 type CORSConfig struct {
@@ -78,7 +74,7 @@ func compileCORSConfig(config CORSConfig) (*corsPolicy, error) {
 
 	methods := config.AllowedMethods
 	if len(methods) == 0 {
-		methods = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions}
+		methods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 	}
 	for _, method := range methods {
 		method = strings.ToUpper(strings.TrimSpace(method))
@@ -103,7 +99,7 @@ func compileCORSConfig(config CORSConfig) (*corsPolicy, error) {
 		key := strings.ToLower(header)
 		if _, exists := policy.headerSet[key]; !exists {
 			policy.headerSet[key] = struct{}{}
-			policy.headers = append(policy.headers, http.CanonicalHeaderKey(header))
+			policy.headers = append(policy.headers, textproto.CanonicalMIMEHeaderKey(header))
 		}
 	}
 
@@ -112,7 +108,7 @@ func compileCORSConfig(config CORSConfig) (*corsPolicy, error) {
 		if !validToken(header) || header == "*" {
 			return nil, fmt.Errorf("%w: invalid exposed header %q", ErrInvalidCORSConfig, header)
 		}
-		policy.exposedHeaders = append(policy.exposedHeaders, http.CanonicalHeaderKey(header))
+		policy.exposedHeaders = append(policy.exposedHeaders, textproto.CanonicalMIMEHeaderKey(header))
 	}
 	return policy, nil
 }
@@ -164,39 +160,29 @@ func validToken(value string) bool {
 	return true
 }
 
-// CORS returns HTTP middleware for the supplied policy. When applied directly
-// to a Goxis App, it registers itself on that app and returns the app, allowing
-// initialization code to call CORS(config)(app) without wrapping main. For any
-// other handler it returns the usual wrapped handler. Invalid configurations
-// are reported by App.Run and fail closed with 500 responses otherwise.
-func CORS(config CORSConfig) Middleware {
+// CORS registers native transport middleware on an application.
+func CORS(config CORSConfig) func(*goxis.App) *goxis.App {
 	policy, err := compileCORSConfig(config)
-	wrap := func(next http.Handler) http.Handler {
-		if err != nil {
-			return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-				http.Error(writer, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-			})
-		}
-		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			if policy.handle(writer, request) {
-				return
+	return func(app *goxis.App) *goxis.App {
+		app.RegisterTransportMiddleware(func(next goxis.Handler) goxis.Handler {
+			return func(ctx *goxis.Context) error {
+				if err != nil {
+					return ctx.Text(500, "Internal Server Error\n")
+				}
+				if policy.handle(ctx.Writer, ctx.Request) {
+					return nil
+				}
+				return next(ctx)
 			}
-			next.ServeHTTP(writer, request)
-		})
-	}
-	return func(next http.Handler) http.Handler {
-		if registrar, ok := next.(httpMiddlewareRegistrar); ok {
-			registrar.RegisterHTTPMiddleware(wrap, err)
-			return next
-		}
-		return wrap(next)
+		}, err)
+		return app
 	}
 }
 
 // OriginGuard rejects requests that do not carry exactly one allowed Origin.
 // This is an additional browser-origin filter, not client authentication.
 // Use full http(s) origins; localhost:port is accepted as an HTTP shorthand.
-func OriginGuard(allowedOrigins ...string) Middleware {
+func OriginGuard(allowedOrigins ...string) func(*goxis.App) *goxis.App {
 	origins := make(map[string]struct{}, len(allowedOrigins))
 	var configErr error
 	for _, origin := range allowedOrigins {
@@ -216,39 +202,28 @@ func OriginGuard(allowedOrigins ...string) Middleware {
 		configErr = fmt.Errorf("%w: at least one origin is required", ErrInvalidOriginGuardConfig)
 	}
 
-	wrap := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			if configErr != nil {
-				http.Error(writer, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-				return
+	return func(app *goxis.App) *goxis.App {
+		app.RegisterTransportMiddleware(func(next goxis.Handler) goxis.Handler {
+			return func(ctx *goxis.Context) error {
+				if configErr != nil {
+					return ctx.Text(500, "Internal Server Error\n")
+				}
+				values := ctx.Request.Header.Values("Origin")
+				if len(values) != 1 {
+					return ctx.Text(403, "Forbidden\n")
+				}
+				origin, err := normalizeOrigin(strings.TrimSpace(values[0]))
+				if _, allowed := origins[origin]; err != nil || !allowed {
+					return ctx.Text(403, "Forbidden\n")
+				}
+				return next(ctx)
 			}
-			requestOrigins := request.Header.Values("Origin")
-			if len(requestOrigins) != 1 {
-				http.Error(writer, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-				return
-			}
-			normalized, err := normalizeOrigin(strings.TrimSpace(requestOrigins[0]))
-			if err != nil {
-				http.Error(writer, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-				return
-			}
-			if _, allowed := origins[normalized]; !allowed {
-				http.Error(writer, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-				return
-			}
-			next.ServeHTTP(writer, request)
-		})
-	}
-	return func(next http.Handler) http.Handler {
-		if registrar, ok := next.(httpMiddlewareRegistrar); ok {
-			registrar.RegisterHTTPMiddleware(wrap, configErr)
-			return next
-		}
-		return wrap(next)
+		}, configErr)
+		return app
 	}
 }
 
-func (policy *corsPolicy) handle(writer http.ResponseWriter, request *http.Request) bool {
+func (policy *corsPolicy) handle(writer goxis.ResponseWriter, request *engine.Request) bool {
 	origin := request.Header.Get("Origin")
 	if origin == "" {
 		return false
@@ -262,26 +237,26 @@ func (policy *corsPolicy) handle(writer http.ResponseWriter, request *http.Reque
 	}
 	preflightMethod := request.Header.Get("Access-Control-Request-Method")
 	requestedHeadersValue := request.Header.Get("Access-Control-Request-Headers")
-	isPreflight := request.Method == http.MethodOptions && (preflightMethod != "" || requestedHeadersValue != "")
+	isPreflight := request.Method == "OPTIONS" && (preflightMethod != "" || requestedHeadersValue != "")
 	if isPreflight {
 		addVary(writer.Header(), "Access-Control-Request-Method")
 		addVary(writer.Header(), "Access-Control-Request-Headers")
 		if strings.TrimSpace(preflightMethod) == "" {
-			http.Error(writer, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			writePolicyError(writer, engine.StatusBadRequest, "Bad Request")
 			return true
 		}
 		if err != nil || !originAllowed {
-			http.Error(writer, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			writePolicyError(writer, engine.StatusForbidden, "Forbidden")
 			return true
 		}
 		method := strings.ToUpper(strings.TrimSpace(preflightMethod))
 		if _, ok := policy.methodSet[method]; !ok {
-			http.Error(writer, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			writePolicyError(writer, engine.StatusForbidden, "Forbidden")
 			return true
 		}
 		requestedHeaders, ok := policy.allowedRequestedHeaders(requestedHeadersValue)
 		if !ok {
-			http.Error(writer, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			writePolicyError(writer, engine.StatusForbidden, "Forbidden")
 			return true
 		}
 		policy.setOriginHeaders(writer.Header(), origin)
@@ -292,7 +267,7 @@ func (policy *corsPolicy) handle(writer http.ResponseWriter, request *http.Reque
 		if policy.maxAge > 0 {
 			writer.Header().Set("Access-Control-Max-Age", strconv.Itoa(policy.maxAge))
 		}
-		writer.WriteHeader(http.StatusNoContent)
+		writer.WriteHeader(engine.StatusNoContent)
 		return true
 	}
 
@@ -309,7 +284,7 @@ func (policy *corsPolicy) handle(writer http.ResponseWriter, request *http.Reque
 	return false
 }
 
-func (policy *corsPolicy) setOriginHeaders(headers http.Header, origin string) {
+func (policy *corsPolicy) setOriginHeaders(headers engine.Header, origin string) {
 	if policy.wildcard {
 		headers.Set("Access-Control-Allow-Origin", "*")
 	} else {
@@ -338,13 +313,13 @@ func (policy *corsPolicy) allowedRequestedHeaders(value string) ([]string, bool)
 		}
 		if !seen[key] {
 			seen[key] = true
-			allowed = append(allowed, http.CanonicalHeaderKey(header))
+			allowed = append(allowed, textproto.CanonicalMIMEHeaderKey(header))
 		}
 	}
 	return allowed, true
 }
 
-func addVary(headers http.Header, value string) {
+func addVary(headers engine.Header, value string) {
 	for _, existing := range headers.Values("Vary") {
 		for _, item := range strings.Split(existing, ",") {
 			if strings.TrimSpace(item) == "*" {
@@ -356,4 +331,11 @@ func addVary(headers http.Header, value string) {
 		}
 	}
 	headers.Add("Vary", value)
+}
+
+func writePolicyError(writer goxis.ResponseWriter, status int, message string) {
+	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	writer.Header().Set("X-Content-Type-Options", "nosniff")
+	_ = writer.WriteHeader(status)
+	_, _ = writer.Write([]byte(message + "\n"))
 }

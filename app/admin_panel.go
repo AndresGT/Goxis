@@ -1,14 +1,15 @@
 package goxis
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AndresGT/Goxis/engine"
 	"io"
 	"net"
-	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -88,7 +89,7 @@ func WithAdminPanel(config AdminPanelConfig) Option {
 		if config.CookieName == "" {
 			config.CookieName = "goxis_admin_session"
 		}
-		if strings.ContainsAny(config.CookieName, " ;,=\t\r\n") {
+		if strings.IndexFunc(config.CookieName, func(ch rune) bool { return ch <= 32 || ch >= 127 || strings.ContainsRune("()<>@,;:\\\"/[]?={}", ch) }) >= 0 {
 			app.startupErr = errors.Join(app.startupErr, errors.New("goxis: invalid admin session cookie name"))
 			return
 		}
@@ -143,6 +144,8 @@ func validAdminBasePath(path string) bool {
 }
 
 type adminPanel struct {
+	runtimeMu        sync.Mutex
+	runtimeSample    runtimeSnapshot
 	app              *App
 	base             string
 	logs             *goxislog.RingBuffer
@@ -162,6 +165,16 @@ type adminPanel struct {
 	loginAttempts    map[string]adminLoginAttempt
 	maxLoginAttempts int
 	loginLockout     time.Duration
+}
+
+// Reuse each sample across SSE subscribers without a background sampler.
+func (p *adminPanel) sampleRuntime() runtimeSnapshot {
+	p.runtimeMu.Lock()
+	defer p.runtimeMu.Unlock()
+	if time.Since(p.runtimeSample.CollectedAt) >= 5*time.Second {
+		p.runtimeSample = snapshotRuntime(p.app)
+	}
+	return p.runtimeSample
 }
 
 type adminLoginAttempt struct {
@@ -224,48 +237,51 @@ func (p *adminPanel) subscribe() (<-chan adminEvent, func()) {
 }
 
 type adminRoute struct {
-	Method        string   `json:"method"`
-	Path          string   `json:"path"`
-	Group         string   `json:"group"`
-	Protected     bool     `json:"protected"`
-	Roles         []string `json:"roles,omitempty"`
-	AnyRole       []string `json:"any_roles,omitempty"`
-	Permissions   []string `json:"permissions,omitempty"`
-	RateLimit     int      `json:"rate_limit_per_minute,omitempty"`
-	MaxConcurrent int      `json:"max_concurrent,omitempty"`
-	QueueLimit    int      `json:"queue_limit,omitempty"`
+	ExampleBody   json.RawMessage  `json:"example_body,omitempty"`
+	Query         []QueryParameter `json:"query,omitempty"`
+	Example       string           `json:"example"`
+	Method        string           `json:"method"`
+	Path          string           `json:"path"`
+	Group         string           `json:"group"`
+	Protected     bool             `json:"protected"`
+	Roles         []string         `json:"roles,omitempty"`
+	AnyRole       []string         `json:"any_roles,omitempty"`
+	Permissions   []string         `json:"permissions,omitempty"`
+	RateLimit     int              `json:"rate_limit_per_minute,omitempty"`
+	MaxConcurrent int              `json:"max_concurrent,omitempty"`
+	QueueLimit    int              `json:"queue_limit,omitempty"`
 }
 
 func (p *adminPanel) matches(path string) bool {
 	return path == p.base || path == p.base+"/" || strings.HasPrefix(path, p.base+"/")
 }
 
-func (p *adminPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (p *adminPanel) serve(w ResponseWriter, r *engine.Request) {
 	if strings.HasPrefix(r.URL.Path, p.base+"/assets/") {
 		p.serveAsset(w, r)
 		return
 	}
 	if r.URL.Path == p.base+"/login" {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			writeError(w, http.StatusMethodNotAllowed)
+		if r.Method != "POST" {
+			w.Header().Set("Allow", "POST")
+			writeError(w, engine.StatusMethodNotAllowed)
 			return
 		}
 		p.login(w, r)
 		return
 	}
 	if r.URL.Path == p.base+"/logout" {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			writeError(w, http.StatusMethodNotAllowed)
+		if r.Method != "POST" {
+			w.Header().Set("Allow", "POST")
+			writeError(w, engine.StatusMethodNotAllowed)
 			return
 		}
 		p.logout(w, r)
 		return
 	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		writeError(w, http.StatusMethodNotAllowed)
+	if r.Method != "GET" {
+		w.Header().Set("Allow", "GET")
+		writeError(w, engine.StatusMethodNotAllowed)
 		return
 	}
 	if r.URL.Path == p.base || r.URL.Path == p.base+"/" {
@@ -284,7 +300,7 @@ func (p *adminPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path != p.base+"/api/logs" && r.URL.Path != p.base+"/api/routes" && r.URL.Path != p.base+"/api/metrics" && r.URL.Path != p.base+"/api/events" {
-		http.NotFound(w, r)
+		writeError(w, engine.StatusNotFound)
 		return
 	}
 	if status := p.authorizeAdmin(r); status != 0 {
@@ -307,23 +323,27 @@ func (p *adminPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *adminPanel) serveAsset(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		writeError(w, http.StatusMethodNotAllowed)
+func (p *adminPanel) serveAsset(w ResponseWriter, r *engine.Request) {
+	if r.Method != "GET" {
+		w.Header().Set("Allow", "GET")
+		writeError(w, engine.StatusMethodNotAllowed)
 		return
 	}
 	name := strings.TrimPrefix(r.URL.Path, p.base+"/assets/")
-	if name != "goxis-logo.jpeg" && name != "goxis-mascot.jpeg" {
-		http.NotFound(w, r)
+	if name != "goxis-logo.jpeg" && name != "goxis-mascot.jpeg" && name != "route-tester.js" {
+		writeError(w, engine.StatusNotFound)
 		return
 	}
 	data, err := adminPanelAssets.ReadFile("admin_assets/" + name)
 	if err != nil {
-		http.NotFound(w, r)
+		writeError(w, engine.StatusNotFound)
 		return
 	}
-	w.Header().Set("Content-Type", "image/jpeg")
+	if name == "route-tester.js" {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "image/jpeg")
+	}
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(data)
@@ -334,17 +354,20 @@ type adminLoginRequest struct {
 	Password string `json:"password"`
 }
 
-func (p *adminPanel) login(w http.ResponseWriter, r *http.Request) {
+func (p *adminPanel) login(w ResponseWriter, r *engine.Request) {
 	clientIP := adminClientIP(r)
 	if retryAfter := p.loginRetryAfter(clientIP, time.Now()); retryAfter > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds()+0.999)))
-		writeError(w, http.StatusTooManyRequests)
+		writeError(w, 429)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if len(r.Body) > 4096 {
+		writeError(w, engine.StatusBadRequest)
+		return
+	}
 	var credentials adminLoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&credentials); err != nil {
-		writeError(w, http.StatusBadRequest)
+	if err := json.NewDecoder(bytes.NewReader(r.Body)).Decode(&credentials); err != nil {
+		writeError(w, engine.StatusBadRequest)
 		return
 	}
 	usernameOK := subtle.ConstantTimeCompare([]byte(credentials.Username), []byte(p.adminUsername)) == 1
@@ -352,30 +375,26 @@ func (p *adminPanel) login(w http.ResponseWriter, r *http.Request) {
 	if !usernameOK || err != nil || !passwordOK {
 		if p.recordFailedLogin(clientIP, time.Now()) {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(p.loginLockout.Seconds()+0.999)))
-			writeError(w, http.StatusTooManyRequests)
+			writeError(w, 429)
 			return
 		}
-		writeError(w, http.StatusUnauthorized)
+		writeError(w, engine.StatusUnauthorized)
 		return
 	}
 	p.clearLoginAttempts(clientIP)
 	session, err := p.tokenManager.GenerateAccessToken(token.Claims{UserID: "goxis-admin-panel", Roles: []string{"admin"}})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError)
+		writeError(w, engine.StatusInternalServerError)
 		return
 	}
 	now := time.Now()
-	http.SetCookie(w, &http.Cookie{
-		Name: p.cookieName, Value: session, Path: p.base + "/", HttpOnly: true,
-		Secure: p.secureCookie || r.TLS != nil, SameSite: http.SameSiteStrictMode,
-		Expires: now.Add(p.sessionTTL), MaxAge: int(p.sessionTTL.Seconds()),
-	})
+	p.setSessionCookie(w, r, session, now.Add(p.sessionTTL), int(p.sessionTTL.Seconds()))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{"authenticated": true, "expires_in": int64(p.sessionTTL.Seconds())})
 }
 
-func adminClientIP(r *http.Request) string {
+func adminClientIP(r *engine.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil {
 		if ip := net.ParseIP(host); ip != nil {
@@ -441,55 +460,45 @@ func (p *adminPanel) clearLoginAttempts(clientIP string) {
 	p.loginMu.Unlock()
 }
 
-func (p *adminPanel) logout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name: p.cookieName, Value: "", Path: p.base + "/", HttpOnly: true,
-		Secure: p.secureCookie || r.TLS != nil, SameSite: http.SameSiteStrictMode,
-		Expires: time.Unix(1, 0), MaxAge: -1,
-	})
+func (p *adminPanel) logout(w ResponseWriter, r *engine.Request) {
+	p.setSessionCookie(w, r, "", time.Unix(1, 0), 0)
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusNoContent)
+	w.WriteHeader(engine.StatusNoContent)
 }
 
-func (p *adminPanel) authorizeAdmin(r *http.Request) int {
-	cookie, err := r.Cookie(p.cookieName)
-	if err != nil {
-		return http.StatusUnauthorized
+func (p *adminPanel) authorizeAdmin(r *engine.Request) int {
+	cookie := r.Cookie(p.cookieName)
+	if cookie == "" {
+		return engine.StatusUnauthorized
 	}
-	claims, err := p.tokenManager.ValidateAccessToken(cookie.Value)
+	claims, err := p.tokenManager.ValidateAccessToken(cookie)
 	if err != nil {
-		return http.StatusUnauthorized
+		return engine.StatusUnauthorized
 	}
 	for _, role := range claims.Roles {
 		if role == "admin" {
 			return 0
 		}
 	}
-	return http.StatusForbidden
+	return engine.StatusForbidden
 }
 
-func (p *adminPanel) serveEvents(w http.ResponseWriter, r *http.Request) {
-	controller := http.NewResponseController(w)
-	_ = controller.SetWriteDeadline(time.Time{})
+func (p *adminPanel) serveEvents(w ResponseWriter, r *engine.Request) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError)
-		return
-	}
 	events, unsubscribe := p.subscribe()
 	defer unsubscribe()
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(engine.StatusOK)
 	_ = writeSSE(w, "metrics", p.app.metrics.snapshot())
 	_ = writeSSE(w, "routes", map[string]any{"routes": p.routes()})
 	_ = writeSSE(w, "logs", map[string]any{"logs": p.logSnapshot()})
 	_ = writeSSE(w, "requests", map[string]any{"requests": p.app.metrics.recentRequests(maxAdminRequestHistory)})
 	_ = writeSSE(w, "queues", p.queueSnapshot())
-	_ = writeSSE(w, "performance", snapshotRuntime(p.app))
-	flusher.Flush()
+	_ = writeSSE(w, "performance", p.sampleRuntime())
+	if w.Flush() != nil {
+		return
+	}
 	keepAlive := time.NewTicker(20 * time.Second)
 	defer keepAlive.Stop()
 	performanceTicker := time.NewTicker(5 * time.Second)
@@ -505,15 +514,19 @@ func (p *adminPanel) serveEvents(w http.ResponseWriter, r *http.Request) {
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
+			if w.Flush() != nil {
+				return
+			}
 		case <-performanceTicker.C:
 			if p.authorizeAdmin(r) != 0 {
 				return
 			}
-			if err := writeSSE(w, "performance", snapshotRuntime(p.app)); err != nil {
+			if err := writeSSE(w, "performance", p.sampleRuntime()); err != nil {
 				return
 			}
-			flusher.Flush()
+			if w.Flush() != nil {
+				return
+			}
 		case event := <-events:
 			if p.authorizeAdmin(r) != 0 {
 				return
@@ -521,7 +534,9 @@ func (p *adminPanel) serveEvents(w http.ResponseWriter, r *http.Request) {
 			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data); err != nil {
 				return
 			}
-			flusher.Flush()
+			if w.Flush() != nil {
+				return
+			}
 		}
 	}
 }
@@ -539,7 +554,7 @@ func (p *adminPanel) logSnapshot() []string {
 	return filtered
 }
 
-func writeSSE(w http.ResponseWriter, name string, value any) error {
+func writeSSE(w ResponseWriter, name string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -550,12 +565,19 @@ func writeSSE(w http.ResponseWriter, name string, value any) error {
 
 func (p *adminPanel) routes() []adminRoute {
 	p.app.mu.RLock()
-	defer p.app.mu.RUnlock()
-	routes := make([]adminRoute, 0, len(p.app.routes))
-	for _, entry := range p.app.routes {
+	entries := append([]routeEntry(nil), p.app.routes...)
+	p.app.mu.RUnlock()
+	routes := make([]adminRoute, 0, len(entries))
+	for _, entry := range entries {
+		var query []QueryParameter
+		if entry.contract != nil {
+			query = entry.contract.query
+		}
 		routes = append(routes, adminRoute{
+			ExampleBody: adminExampleBody(entry.contract), Query: query,
 			Method: entry.method, Path: entry.path, Group: entry.group, Protected: entry.protected,
-			Roles: append([]string(nil), entry.policy.Roles...), AnyRole: append([]string(nil), entry.policy.AnyRole...),
+			Example: adminRouteExample(entry),
+			Roles:   append([]string(nil), entry.policy.Roles...), AnyRole: append([]string(nil), entry.policy.AnyRole...),
 			Permissions: append([]string(nil), entry.policy.Permissions...), RateLimit: entry.rateLimit,
 			MaxConcurrent: entry.maxConcurrent, QueueLimit: entry.queueLimit,
 		})
@@ -598,4 +620,12 @@ func (p *adminPanel) publishQueueRoute(entry *routeEntry) {
 	}
 	status := entry.queue.snapshot(entry.method, entry.path, entry.group, entry.maxConcurrent, entry.queueLimit)
 	p.publish("queue_route", status)
+}
+
+func (p *adminPanel) setSessionCookie(w ResponseWriter, r *engine.Request, value string, expires time.Time, maxAge int) {
+	cookie := fmt.Sprintf("%s=%s; Path=%s/; Expires=%s; Max-Age=%d; HttpOnly; SameSite=Strict", p.cookieName, value, p.base, expires.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"), maxAge)
+	if p.secureCookie || r.Secure {
+		cookie += "; Secure"
+	}
+	w.Header().Add("Set-Cookie", cookie)
 }

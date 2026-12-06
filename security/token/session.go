@@ -22,6 +22,9 @@ var (
 	// ErrSessionStoreFailed se retorna cuando el almacenamiento de sesiones
 	// no puede completar la operación (fallo de BD, Redis, etc.).
 	ErrSessionStoreFailed = errors.New("fallo en el almacenamiento de sesiones")
+
+	// ErrAtomicSessionStoreRequired means strict mode rejected a legacy store.
+	ErrAtomicSessionStoreRequired = errors.New("token: atomic session store required")
 )
 
 // =============================================================================
@@ -124,6 +127,10 @@ type SessionConfig struct {
 	// Store es el almacenamiento de sesiones a utilizar.
 	// Si es nil, se usa MemorySessionStore (solo para desarrollo/testing).
 	Store SessionStore
+
+	// RequireAtomicStore rejects mutating operations before touching a legacy
+	// store. Inspect Atomicity to distinguish instance-local from shared guarantees.
+	RequireAtomicStore bool
 }
 
 // =============================================================================
@@ -155,6 +162,36 @@ type SessionStore interface {
 	CleanExpired() (int, error)
 }
 
+// SessionAtomicity describes the scope of a store's atomic session operations.
+type SessionAtomicity uint8
+
+const (
+	SessionAtomicityNone SessionAtomicity = iota
+	// SessionAtomicityInstance coordinates callers sharing one store instance only.
+	SessionAtomicityInstance
+	// SessionAtomicityShared coordinates all processes using the same backend.
+	SessionAtomicityShared
+)
+
+// AtomicSessionStore extends SessionStore without changing legacy implementations.
+// All four operations must be linearizable with respect to one another. Creation
+// must enforce the user limit and insert together; validation must check current
+// state and touch activity without overwriting revocation. Global revocation and
+// creation must serialize by user, including users with no existing sessions.
+// Returned and supplied Session values must not alias internal state.
+//
+// Shared implementations require backend transactions/locks or atomic scripts,
+// not a Go mutex. Raw Save is a legacy replacement API and is not part of this
+// contract: callers must not mix it with managed atomic lifecycle operations.
+type AtomicSessionStore interface {
+	SessionStore
+	SessionAtomicity() SessionAtomicity
+	CreateSessionAtomic(session *Session, maxConcurrent int) error
+	ValidateSessionAtomic(sessionID string) (*Session, error)
+	RevokeSessionAtomic(sessionID, reason string) error
+	RevokeUserSessionsAtomic(userID, reason string) error
+}
+
 // =============================================================================
 // Implementación en Memoria (para desarrollo/testing)
 // =============================================================================
@@ -178,7 +215,8 @@ func NewMemorySessionStore() *MemorySessionStore {
 func (s *MemorySessionStore) Save(session *Session) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sessions[session.ID] = session
+	sessionCopy := *session
+	s.sessions[session.ID] = &sessionCopy
 	return nil
 }
 
@@ -250,6 +288,93 @@ func (s *MemorySessionStore) CleanExpired() (int, error) {
 	return count, nil
 }
 
+// SessionAtomicity reports instance-local atomicity, never distributed guarantees.
+func (s *MemorySessionStore) SessionAtomicity() SessionAtomicity {
+	return SessionAtomicityInstance
+}
+
+// CreateSessionAtomic enforces the limit and saves a detached copy under one lock.
+func (s *MemorySessionStore) CreateSessionAtomic(session *Session, maxConcurrent int) error {
+	if session == nil || maxConcurrent < 1 {
+		return errors.New("token: session and positive concurrent limit required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.sessions[session.ID]; exists {
+		return errors.New("token: duplicate session identifier")
+	}
+	now := time.Now()
+	active := make([]*Session, 0)
+	for _, current := range s.sessions {
+		if current.UserID == session.UserID && current.IsActive() {
+			active = append(active, current)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].CreatedAt.Equal(active[j].CreatedAt) {
+			return active[i].ID < active[j].ID
+		}
+		return active[i].CreatedAt.Before(active[j].CreatedAt)
+	})
+	for i := 0; i < len(active)-maxConcurrent+1; i++ {
+		revokeMemorySession(active[i], "max_concurrent_sessions_exceeded", now)
+	}
+	copy := *session
+	s.sessions[copy.ID] = &copy
+	return nil
+}
+
+// ValidateSessionAtomic checks and touches current state without a read/save gap.
+func (s *MemorySessionStore) ValidateSessionAtomic(id string) (*Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[id]
+	if !ok {
+		return nil, ErrSessionNotFound
+	}
+	if !session.IsValid || !session.RevokedAt.IsZero() {
+		return nil, security.ErrSessionExpired
+	}
+	if session.IsExpired() {
+		revokeMemorySession(session, "expired", time.Now())
+		return nil, security.ErrSessionExpired
+	}
+	session.LastActivityAt = time.Now()
+	copy := *session
+	return &copy, nil
+}
+
+// RevokeSessionAtomic revokes current state under the same lifecycle lock.
+func (s *MemorySessionStore) RevokeSessionAtomic(id, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[id]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	revokeMemorySession(session, reason, time.Now())
+	return nil
+}
+
+// RevokeUserSessionsAtomic serializes global revocation with creation and touches.
+func (s *MemorySessionStore) RevokeUserSessionsAtomic(userID, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for _, session := range s.sessions {
+		if session.UserID == userID && session.IsActive() {
+			revokeMemorySession(session, reason, now)
+		}
+	}
+	return nil
+}
+
+func revokeMemorySession(session *Session, reason string, now time.Time) {
+	session.IsValid = false
+	session.RevokedAt = now
+	session.RevokeReason = reason
+}
+
 // =============================================================================
 // Manager de Sesiones
 // =============================================================================
@@ -258,6 +383,26 @@ func (s *MemorySessionStore) CleanExpired() (int, error) {
 type SessionManager struct {
 	config SessionConfig
 	store  SessionStore
+}
+
+// Atomicity reports the declared scope of the optional atomic lifecycle contract.
+// A legacy store (or an unknown scope) reports None. Shared scope is a backend
+// implementation promise; the manager cannot verify an external store's code.
+func (m *SessionManager) Atomicity() SessionAtomicity {
+	if store, ok := m.store.(AtomicSessionStore); ok {
+		scope := store.SessionAtomicity()
+		if scope == SessionAtomicityInstance || scope == SessionAtomicityShared {
+			return scope
+		}
+	}
+	return SessionAtomicityNone
+}
+
+func (m *SessionManager) checkAtomicStore() error {
+	if m.config.RequireAtomicStore && m.Atomicity() == SessionAtomicityNone {
+		return ErrAtomicSessionStoreRequired
+	}
+	return nil
 }
 
 // NewSessionManager crea un nuevo manager de sesiones con la configuración proporcionada.
@@ -339,6 +484,12 @@ type SessionInfo struct {
 var randomString = crypto.RandomString
 
 func (m *SessionManager) CreateSession(info SessionInfo) (string, error) {
+	if err := m.checkAtomicStore(); err != nil {
+		return "", err
+	}
+	if m.config.MaxConcurrentSessions < 1 {
+		return "", errors.New("token: concurrent session limit must be positive")
+	}
 	// Generar ID de sesión criptográficamente seguro
 	sessionID, err := randomString(32)
 	if err != nil {
@@ -362,6 +513,14 @@ func (m *SessionManager) CreateSession(info SessionInfo) (string, error) {
 		IsValid:        true,
 	}
 
+	if m.Atomicity() != SessionAtomicityNone {
+		if err := m.store.(AtomicSessionStore).CreateSessionAtomic(session, m.config.MaxConcurrentSessions); err != nil {
+			return "", err
+		}
+		return sessionID, nil
+	}
+
+	// Legacy compatibility path: no atomic lifecycle guarantee.
 	// Aplicar límite de sesiones concurrentes
 	if err := m.enforceConcurrentLimit(info.UserID); err != nil {
 		return "", err
@@ -441,6 +600,12 @@ func (m *SessionManager) GetSession(sessionID string) (*Session, error) {
 //	// Sesión válida, continuar con el request
 //	userID := session.UserID
 func (m *SessionManager) ValidateSession(sessionID string) (*Session, error) {
+	if err := m.checkAtomicStore(); err != nil {
+		return nil, err
+	}
+	if m.Atomicity() != SessionAtomicityNone {
+		return m.store.(AtomicSessionStore).ValidateSessionAtomic(sessionID)
+	}
 	session, err := m.store.Get(sessionID)
 	if err != nil {
 		return nil, ErrSessionNotFound
@@ -476,6 +641,12 @@ func (m *SessionManager) ValidateSession(sessionID string) (*Session, error) {
 //
 //	err := sessionManager.RevokeSession(sessionID, "user_logout")
 func (m *SessionManager) RevokeSession(sessionID, reason string) error {
+	if err := m.checkAtomicStore(); err != nil {
+		return err
+	}
+	if m.Atomicity() != SessionAtomicityNone {
+		return m.store.(AtomicSessionStore).RevokeSessionAtomic(sessionID, reason)
+	}
 	session, err := m.store.Get(sessionID)
 	if err != nil {
 		return ErrSessionNotFound
@@ -498,6 +669,12 @@ func (m *SessionManager) RevokeSession(sessionID, reason string) error {
 //
 //	err := sessionManager.RevokeAllUserSessions("user-123", "password_changed")
 func (m *SessionManager) RevokeAllUserSessions(userID, reason string) error {
+	if err := m.checkAtomicStore(); err != nil {
+		return err
+	}
+	if m.Atomicity() != SessionAtomicityNone {
+		return m.store.(AtomicSessionStore).RevokeUserSessionsAtomic(userID, reason)
+	}
 	sessions, err := m.store.GetByUserID(userID)
 	if err != nil {
 		return err
@@ -559,6 +736,9 @@ func (m *SessionManager) GetUserSessions(userID string) ([]*Session, error) {
 //	    }
 //	}()
 func (m *SessionManager) CleanExpiredSessions() (int, error) {
+	if err := m.checkAtomicStore(); err != nil {
+		return 0, err
+	}
 	return m.store.CleanExpired()
 }
 
@@ -572,6 +752,7 @@ func (m *SessionManager) GetConfig() SessionConfig {
 // =============================================================================
 
 var defaultSessionManager *SessionManager
+var defaultSessionMu sync.RWMutex
 
 func init() {
 	// Instancia global inicializada por defecto con configuración para desarrollo.
@@ -590,12 +771,20 @@ func init() {
 //	    MaxConcurrentSessions: 3,
 //	})
 func InitSession(config SessionConfig) error {
-	defaultSessionManager = NewSessionManager(config)
+	manager := NewSessionManager(config)
+	if err := manager.checkAtomicStore(); err != nil {
+		return err
+	}
+	defaultSessionMu.Lock()
+	defaultSessionManager = manager
+	defaultSessionMu.Unlock()
 	return nil
 }
 
 // GetDefaultSession devuelve la instancia global actual del SessionManager.
 func GetDefaultSession() *SessionManager {
+	defaultSessionMu.RLock()
+	defer defaultSessionMu.RUnlock()
 	return defaultSessionManager
 }
 
@@ -603,40 +792,40 @@ func GetDefaultSession() *SessionManager {
 
 // CreateQuickSession crea una sesión rápida usando el manager global.
 func CreateQuickSession(info SessionInfo) (string, error) {
-	return defaultSessionManager.CreateSession(info)
+	return GetDefaultSession().CreateSession(info)
 }
 
 // ValidateQuickSession valida una sesión usando el manager global.
 func ValidateQuickSession(sessionID string) (*Session, error) {
-	return defaultSessionManager.ValidateSession(sessionID)
+	return GetDefaultSession().ValidateSession(sessionID)
 }
 
 // RevokeQuickSession revoca una sesión usando el manager global.
 func RevokeQuickSession(sessionID, reason string) error {
-	return defaultSessionManager.RevokeSession(sessionID, reason)
+	return GetDefaultSession().RevokeSession(sessionID, reason)
 }
 
 // RevokeAllQuickSessions revoca todas las sesiones de un usuario.
 func RevokeAllQuickSessions(userID, reason string) error {
-	return defaultSessionManager.RevokeAllUserSessions(userID, reason)
+	return GetDefaultSession().RevokeAllUserSessions(userID, reason)
 }
 
 // GetQuickUserSessions obtiene las sesiones activas de un usuario.
 func GetQuickUserSessions(userID string) ([]*Session, error) {
-	return defaultSessionManager.GetUserSessions(userID)
+	return GetDefaultSession().GetUserSessions(userID)
 }
 
 // QuickSessionExists verifica si una sesión existe y está activa.
 // Retorna true si la sesión es válida, false en caso contrario.
 func QuickSessionExists(sessionID string) bool {
-	session, err := defaultSessionManager.ValidateSession(sessionID)
+	session, err := GetDefaultSession().ValidateSession(sessionID)
 	return err == nil && session != nil && session.IsActive()
 }
 
 // GetSessionUserID extrae el UserID de una sesión válida.
 // Retorna string vacío si la sesión es inválida.
 func GetSessionUserID(sessionID string) string {
-	session, err := defaultSessionManager.GetSession(sessionID)
+	session, err := GetDefaultSession().GetSession(sessionID)
 	if err != nil || !session.IsActive() {
 		return ""
 	}

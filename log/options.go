@@ -29,8 +29,6 @@ func WithFormat(format Format) Option {
 }
 func WithTimeFormat(layout string) Option {
 	return func(c *Config) {
-		if layout != "" {
-			c.TimeFormat = layout
-		}
+		c.TimeFormat = layout
 	}
 }

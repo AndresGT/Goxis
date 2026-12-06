@@ -1,7 +1,7 @@
 package main
 
 import (
-	"net/http"
+	"github.com/AndresGT/Goxis/engine"
 	"time"
 
 	goxis "github.com/AndresGT/Goxis/app"
@@ -24,14 +24,14 @@ func RegisterDemoRoutes(api *goxis.Group) error {
 func slowRoute(ctx *goxis.Context) error {
 	select {
 	case <-time.After(3 * time.Second):
-		return ctx.JSON(http.StatusOK, map[string]any{"route": "queued", "message": "Handler completado."})
+		return ctx.JSON(engine.StatusOK, map[string]any{"route": "queued", "message": "Handler completado."})
 	case <-ctx.Request.Context().Done():
 		return ctx.Request.Context().Err()
 	}
 }
 
 func publicRoute(ctx *goxis.Context) error {
-	return ctx.JSON(http.StatusOK, map[string]any{
+	return ctx.JSON(engine.StatusOK, map[string]any{
 		"route":   "public",
 		"message": "No requiere token.",
 	})
@@ -39,7 +39,7 @@ func publicRoute(ctx *goxis.Context) error {
 
 func privateRoute(ctx *goxis.Context) error {
 	claims := middleware.MustClaims(ctx)
-	return ctx.JSON(http.StatusOK, map[string]any{
+	return ctx.JSON(engine.StatusOK, map[string]any{
 		"route":   "private",
 		"message": "Requiere un access token válido, sin exigir un rol específico.",
 		"user_id": claims.UserID,
@@ -49,7 +49,7 @@ func privateRoute(ctx *goxis.Context) error {
 
 func adminRoute(ctx *goxis.Context) error {
 	claims := middleware.MustClaims(ctx)
-	return ctx.JSON(http.StatusOK, map[string]any{
+	return ctx.JSON(engine.StatusOK, map[string]any{
 		"route":               "group with role",
 		"message":             "Acceso concedido al grupo admin.",
 		"user_id":             claims.UserID,
@@ -60,7 +60,7 @@ func adminRoute(ctx *goxis.Context) error {
 
 func memberRoute(ctx *goxis.Context) error {
 	claims := middleware.MustClaims(ctx)
-	return ctx.JSON(http.StatusOK, map[string]any{
+	return ctx.JSON(engine.StatusOK, map[string]any{
 		"route":   "group without role",
 		"message": "Grupo privado sin requisito de rol.",
 		"user_id": claims.UserID,
