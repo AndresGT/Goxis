@@ -24,7 +24,7 @@ El demo genera tokens de access para `demo-admin` y `demo-viewer`, y los imprime
 | `GET /api/public/rate-limited` | Pública, 2 solicitudes/minuto | `200` en las primeras dos; después `429` |
 | `GET /api/public/queued` | Pública, 1 handler activo y 1 en espera | `200`; una tercera petición simultánea recibe `503` |
 
-Las cuatro rutas se registran juntas en un solo `public.RegisterRoutes(...)`. Cada ruta tiene método y path únicos. `RateLimit`, `MaxConcurrent` y `QueueLimit` se aplican individualmente a cada combinación de método y path.
+Las rutas se registran juntas en un solo `public.RegisterRoutes(...)`. Cada ruta tiene método y path únicos. `RateLimit`, `MaxConcurrent` y `QueueLimit` se aplican individualmente a cada combinación de método y path.
 
 Ejemplos PowerShell, reemplazando el token por el valor impreso al iniciar:
 
@@ -57,6 +57,17 @@ El demo deja `SecureCookie` desactivado para funcionar por HTTP en loopback. Si 
 
 Los logs se escriben en `logs/goxis-appdemo.log` y se conservan al reiniciar. La rotación mantiene cinco archivos de hasta 10 MiB cada uno. El panel también carga las líneas recientes de esos archivos al iniciar.
 
-El demo inicia por HTTP/1.1 sobre TCP. Para probar el panel sobre HTTP/3,
+El demo inicia por HTTP/1.1 sobre TCP. Para probar la negociación HTTPS con el panel,
 usa la [configuración HTTPS y QUIC de la aplicación](../../app/README.md#https-sobre-tcp-y-http3-sobre-udp)
-y sigue la [verificación en navegador](../../engine/README.md#verificación-en-navegador).
+y sigue la [verificación de RunTLS](../../app/README.md#verificar-la-negociación-de-runtls).
+
+
+### Ver métricas del laboratorio QUIC
+
+En PowerShell, ejecuta `$env:GOXIS_APPDEMO_QUIC_LAB = '1'` antes de iniciar
+el demo. En una shell POSIX usa `GOXIS_APPDEMO_QUIC_LAB=1 go run ./examples/appdemo`.
+En **Rendimiento → QUIC de laboratorio** deben aparecer dos handshakes
+completados, uno por extremo del intercambio de loopback. Los contadores
+de pérdidas y CE registran solo eventos observados. La prueba con pérdida,
+latencia variable y CE se ejecuta por separado con
+`go test ./internal/quiclab -run TestUDPHandshakeWithVariableLatencyLossAndReordering`.

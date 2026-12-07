@@ -13,7 +13,7 @@
 - [Rutas, grupos y límites](#rutas-grupos-y-límites)
 - [Middleware, CORS y autorización](#middleware-cors-y-autorización)
 - [Seguridad y tokens](#seguridad-y-tokens)
-- [HTTP/1.1 y HTTP/3](#http11-y-http3)
+- [Protocolos HTTP](#protocolos-http)
 - [Panel administrativo](#panel-administrativo)
 - [Estructura y ejemplos](#estructura-y-ejemplos)
 - [Verificación y preparación](#verificación-y-preparación)
@@ -22,7 +22,7 @@
 ## Requisitos e instalación
 
 - Go `1.27.1` o compatible con la directiva `go` del módulo.
-- La dependencia directa `golang.org/x/crypto` se utiliza en los métodos de hashing de contraseñas. Goxis no requiere Gin, Fiber ni una biblioteca JWT externa.
+- El motor y el despacho HTTP son nativos. Las dependencias de transporte y compresión incluyen `quic-go` para QUIC, QPACK para HTTP/3 y HPACK para HTTP/2. Consulta el [inventario del módulo](go.mod).
 
 Añade el módulo al proyecto:
 
@@ -126,21 +126,24 @@ Goxis implementa su formato de token con primitivas criptográficas estándar; n
 - [Auditoría](security/audit/README.md)
 - [Políticas y niveles](security/README.md)
 
-## HTTP/1.1 y HTTP/3
+## Protocolos HTTP
 
-`app.Run` sirve HTTP/1.1 sobre TCP. Para HTTPS, usa `NewNativeServer` y
-`ServeTLS`. HTTP/3 experimental se activa por separado con `RunHTTP3` sobre
-QUIC y UDP. `WithHTTP3Advertisement(puertoUDP)` permite descubrir HTTP/3
-desde HTTPS sobre TCP mediante `Alt-Svc`. Ambos listeners sirven las mismas
-rutas y el mismo panel cuando comparten la instancia de aplicación.
+| Arranque | Protocolos |
+| --- | --- |
+| `app.Run(":8080")` | HTTP/1.1 sobre TCP sin TLS |
+| `app.RunTLS(ctx, ":8443", tlsConfig)` | HTTP/2 mediante ALPN con TLS 1.3 y HTTP/1.1 como alternativa |
+| `app.RunTLS` con `goxis.WithHTTP3Advertisement(8443)` | Los protocolos anteriores, más HTTP/3 sobre UDP con `quic-go` y anuncio `Alt-Svc` |
+| `ServeHTTP2Lab` y `ServeHTTP3Lab` | Perfiles de laboratorio en loopback. El segundo usa QUIC propio. |
 
-En Zen 1.25b se verificó el descubrimiento automático, el panel por HTTP/3 y
-el retorno a HTTP/1.1 al retirar UDP. Consulta la [configuración de la aplicación](app/README.md#https-sobre-tcp-y-http3-sobre-udp)
-y la [prueba en navegador](engine/README.md#verificación-en-navegador).
+Con `RunTLS`, curl y Zen completaron la secuencia HTTP/2 → HTTP/3 →
+HTTP/2 al interrumpir UDP en el trayecto. curl también confirmó HTTP/1.1
+durante el corte. Consulta la [configuración de HTTPS y QUIC](app/README.md#https-sobre-tcp-y-http3-sobre-udp),
+la [prueba reproducible](app/README.md#verificar-la-negociación-de-runtls)
+y el [alcance del motor](engine/README.md).
 
 ## Panel administrativo
 
-El panel opcional se sirve desde el mismo listener, por defecto en `/_goxis/admin`. Incluye logs, grupos y rutas, historial reciente por ruta, colas/rechazos y métricas del proceso Go. Usa una sesión de cookie `HttpOnly` y un flujo SSE para actualizar la interfaz; las rutas del panel se excluyen de los access logs y de las métricas de la API.
+El panel opcional se sirve desde el mismo listener, por defecto en `/_goxis/admin`. Incluye logs, políticas y prueba interactiva de rutas, historial reciente, colas y métricas del proceso Go. **Rendimiento → Protocolos activos** muestra los endpoints del proceso y distingue los de laboratorio. Usa una sesión de cookie `HttpOnly` y un flujo SSE para actualizar la interfaz; las rutas del panel se excluyen de los access logs y de las métricas de la API.
 
 Configúralo con `goxis.WithAdminPanel(...)`, un hash de contraseña y un `TokenManager` con secreto persistente. En HTTPS directo, Goxis marca la cookie `Secure`; detrás de un proxy que termina TLS, establece `SecureCookie: true`. Las métricas y el historial de solicitudes son muestras en memoria; los logs pueden persistir en archivo. El almacenamiento de colas y rate limits también es por proceso.
 
@@ -150,12 +153,15 @@ Configúralo con `goxis.WithAdminPanel(...)`, un hash de contraseña y un `Token
 
 ```text
 app/                    Aplicación HTTP, router, contexto, servidor y panel
+engine/                 Motor HTTP nativo y listeners
+internal/quiclab/        Transporte QUIC propio de laboratorio
 middleware/             CORS, autenticación por token y RBAC
 security/               Tokens/sesiones, crypto, auditoría y políticas
 log/                    Logger global/instanciado y formatos de salida
 assets/brand/           Logo oficial
 examples/
   appdemo/              Rutas públicas/protegidas, grupos, colas y panel
+  enginedemo/           Motor nativo sin el router de aplicación
   auditdemo/            Registro y consulta de auditoría
   cryptodemo/            Hashing, cifrado y generación de claves
   logdemo/               Niveles y configuración de logs

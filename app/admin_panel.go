@@ -110,6 +110,7 @@ func WithAdminPanel(config AdminPanelConfig) Option {
 			app.startupErr = errors.Join(app.startupErr, fmt.Errorf("goxis: open admin log file: %w", err))
 			return
 		}
+		metrics := newRequestMetrics(config.MaxMetricSamples)
 		buffer := goxislog.NewRingBuffer(config.MaxLogEntries)
 		for _, line := range recent {
 			_, _ = io.WriteString(buffer, line+"\n")
@@ -125,7 +126,7 @@ func WithAdminPanel(config AdminPanelConfig) Option {
 		buffer.SetOnLine(func(line string) { panel.publish("log", map[string]string{"line": line}) })
 		panel.detachLogWriter = goxislog.GetDefault().AddWriter(io.MultiWriter(buffer, fileLogger))
 		app.adminPanel = panel
-		app.metrics = newRequestMetrics(config.MaxMetricSamples)
+		app.metrics = metrics
 		app.metrics.onUpdate = func() { panel.publish("metrics", app.metrics.snapshot()) }
 	}
 }
@@ -189,9 +190,7 @@ func (p *adminPanel) close() error {
 		if p.detachLogWriter != nil {
 			p.detachLogWriter()
 		}
-		if p.fileLogger != nil {
-			err = p.fileLogger.Close()
-		}
+		err = p.fileLogger.Close()
 	})
 	return err
 }
@@ -330,7 +329,15 @@ func (p *adminPanel) serveAsset(w ResponseWriter, r *engine.Request) {
 		return
 	}
 	name := strings.TrimPrefix(r.URL.Path, p.base+"/assets/")
-	if name != "goxis-logo.jpeg" && name != "goxis-mascot.jpeg" && name != "route-tester.js" {
+	var contentType string
+	switch name {
+	case "goxis-neon-fox.png":
+		contentType = "image/png"
+	case "goxis-logo.jpeg", "goxis-mascot.jpeg":
+		contentType = "image/jpeg"
+	case "route-tester.js":
+		contentType = "text/javascript; charset=utf-8"
+	default:
 		writeError(w, engine.StatusNotFound)
 		return
 	}
@@ -339,11 +346,7 @@ func (p *adminPanel) serveAsset(w ResponseWriter, r *engine.Request) {
 		writeError(w, engine.StatusNotFound)
 		return
 	}
-	if name == "route-tester.js" {
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	} else {
-		w.Header().Set("Content-Type", "image/jpeg")
-	}
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(data)
@@ -487,16 +490,41 @@ func (p *adminPanel) serveEvents(w ResponseWriter, r *engine.Request) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
+	shutdown := r.ShutdownStarted()
+	stopping := func() bool {
+		select {
+		case <-shutdown:
+			return true
+		case <-r.Context().Done():
+			return true
+		default:
+			return false
+		}
+	}
+	if stopping() {
+		return
+	}
 	events, unsubscribe := p.subscribe()
 	defer unsubscribe()
-	w.WriteHeader(engine.StatusOK)
-	_ = writeSSE(w, "metrics", p.app.metrics.snapshot())
-	_ = writeSSE(w, "routes", map[string]any{"routes": p.routes()})
-	_ = writeSSE(w, "logs", map[string]any{"logs": p.logSnapshot()})
-	_ = writeSSE(w, "requests", map[string]any{"requests": p.app.metrics.recentRequests(maxAdminRequestHistory)})
-	_ = writeSSE(w, "queues", p.queueSnapshot())
-	_ = writeSSE(w, "performance", p.sampleRuntime())
-	if w.Flush() != nil {
+	if err := w.WriteHeader(engine.StatusOK); err != nil {
+		return
+	}
+	for _, item := range []struct {
+		name string
+		data any
+	}{
+		{"metrics", p.app.metrics.snapshot()},
+		{"routes", map[string]any{"routes": p.routes()}},
+		{"logs", map[string]any{"logs": p.logSnapshot()}},
+		{"requests", map[string]any{"requests": p.app.metrics.recentRequests(maxAdminRequestHistory), "limit": min(maxAdminRequestHistory, len(p.app.metrics.samples))}},
+		{"queues", p.queueSnapshot()},
+		{"performance", p.sampleRuntime()},
+	} {
+		if stopping() || writeSSE(w, item.name, item.data) != nil {
+			return
+		}
+	}
+	if stopping() || w.Flush() != nil {
 		return
 	}
 	keepAlive := time.NewTicker(20 * time.Second)
@@ -505,10 +533,12 @@ func (p *adminPanel) serveEvents(w ResponseWriter, r *engine.Request) {
 	defer performanceTicker.Stop()
 	for {
 		select {
+		case <-shutdown:
+			return
 		case <-r.Context().Done():
 			return
 		case <-keepAlive.C:
-			if p.authorizeAdmin(r) != 0 {
+			if stopping() || p.authorizeAdmin(r) != 0 {
 				return
 			}
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
@@ -518,7 +548,7 @@ func (p *adminPanel) serveEvents(w ResponseWriter, r *engine.Request) {
 				return
 			}
 		case <-performanceTicker.C:
-			if p.authorizeAdmin(r) != 0 {
+			if stopping() || p.authorizeAdmin(r) != 0 {
 				return
 			}
 			if err := writeSSE(w, "performance", p.sampleRuntime()); err != nil {
@@ -528,7 +558,7 @@ func (p *adminPanel) serveEvents(w ResponseWriter, r *engine.Request) {
 				return
 			}
 		case event := <-events:
-			if p.authorizeAdmin(r) != 0 {
+			if stopping() || p.authorizeAdmin(r) != 0 {
 				return
 			}
 			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data); err != nil {

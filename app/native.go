@@ -3,8 +3,11 @@ package goxis
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"time"
 
 	"github.com/AndresGT/Goxis/engine"
 )
@@ -50,4 +53,70 @@ func (app *App) RunHTTP3(ctx context.Context, addr string, config *tls.Config) e
 	}
 	defer socket.Close()
 	return server.ServeHTTP3(ctx, socket, config)
+}
+
+// RunTLS serves HTTPS on addr and negotiates HTTP/2 or HTTP/1.1. When
+// WithHTTP3Advertisement is configured it also starts HTTP/3 on that UDP port.
+func (app *App) RunTLS(ctx context.Context, addr string, config *tls.Config) error {
+	if config == nil {
+		return fmt.Errorf("goxis: TLS config required")
+	}
+	server, err := app.NewNativeServer()
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	app.mu.RLock()
+	port := app.http3Port
+	app.mu.RUnlock()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	tcpDone := make(chan error, 1)
+	var udpDone chan error
+	if port != 0 {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return err
+		}
+		socket, err := net.ListenPacket("udp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if err != nil {
+			return err
+		}
+		defer socket.Close()
+		udpDone = make(chan error, 1)
+		go func() { udpDone <- server.ServeHTTP3(ctx, socket, config) }()
+	}
+	go func() { tcpDone <- server.ServeNegotiatedTLS(listener, config) }()
+	select {
+	case <-ctx.Done():
+	case err = <-tcpDone:
+		tcpDone = nil
+	case err = <-udpDone:
+		udpDone = nil
+	}
+	stop()
+	grace, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if shutdownErr := server.Shutdown(grace); shutdownErr != nil {
+		_ = server.Close()
+		err = errors.Join(err, shutdownErr)
+	}
+	if tcpDone != nil {
+		if e := <-tcpDone; !errors.Is(e, engine.ErrServerClosed) {
+			err = errors.Join(err, e)
+		}
+	}
+	if udpDone != nil {
+		select {
+		case e := <-udpDone:
+			err = errors.Join(err, e)
+		case <-grace.Done():
+			err = errors.Join(err, grace.Err())
+		}
+	}
+	return err
 }

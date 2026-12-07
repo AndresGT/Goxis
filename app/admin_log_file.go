@@ -26,6 +26,12 @@ type adminLogFile struct {
 }
 
 func openAdminLogFile(path string, maxBytes int64, maxFiles int) (*adminLogFile, []string, error) {
+	var recent []string
+	writer, err := openAdminRecordFile(path, maxBytes, maxFiles, func(line string) { recent = append(recent, line) })
+	return writer, recent, err
+}
+
+func openAdminRecordFile(path string, maxBytes int64, maxFiles int, visit func(string)) (*adminLogFile, error) {
 	if path == "" {
 		path = defaultAdminLogPath
 	}
@@ -42,59 +48,58 @@ func openAdminLogFile(path string, maxBytes int64, maxFiles int) (*adminLogFile,
 		maxFiles = 100
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	recent, err := readRecentAdminLogFiles(path, maxFiles)
+	err := visitAdminRecordFiles(path, maxFiles, visit)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := file.Chmod(0600); err != nil {
 		_ = file.Close()
-		return nil, nil, err
+		return nil, err
 	}
 	info, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
-		return nil, nil, err
+		return nil, err
 	}
-	return &adminLogFile{path: path, maxBytes: maxBytes, maxFiles: maxFiles, file: file, size: info.Size()}, recent, nil
+	return &adminLogFile{path: path, maxBytes: maxBytes, maxFiles: maxFiles, file: file, size: info.Size()}, nil
 }
 
-func readRecentAdminLogFiles(path string, maxFiles int) ([]string, error) {
+func visitAdminRecordFiles(path string, maxFiles int, visit func(string)) error {
 	paths := make([]string, 0, maxFiles+1)
 	for index := maxFiles; index >= 1; index-- {
 		paths = append(paths, path+"."+itoa(index))
 	}
 	paths = append(paths, path)
-	var recent []string
 	for _, name := range paths {
 		file, err := os.Open(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		scanner := bufio.NewScanner(file)
 		scanner.Buffer(make([]byte, 4096), 1<<20)
 		for scanner.Scan() {
-			recent = append(recent, scanner.Text())
+			visit(scanner.Text())
 		}
 		scanErr := scanner.Err()
 		closeErr := file.Close()
 		if scanErr != nil {
-			return nil, scanErr
+			return scanErr
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			return closeErr
 		}
 	}
-	return recent, nil
+	return nil
 }
 
 func (w *adminLogFile) Write(data []byte) (int, error) {

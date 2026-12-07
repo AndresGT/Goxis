@@ -50,6 +50,7 @@ func (s *Server) ServeHTTP3(ctx context.Context, socket net.PacketConn, config *
 		return err
 	}
 	defer closeTransport()
+	defer registerEndpoint(ActiveEndpoint{Protocol: "HTTP/3", Transport: "UDP/QUIC", Address: socket.LocalAddr().String()})()
 	slots := make(chan struct{}, s.config.MaxConnections)
 	var connections sync.WaitGroup
 	runCtx, cancel := context.WithCancel(ctx)
@@ -113,7 +114,7 @@ func (s *Server) serveH3Conn(ctx context.Context, conn h3Connection) {
 		case s.slots <- struct{}{}:
 			// Streams can become readable out of order.
 			cutoff = max(cutoff, stream.StreamID()+4)
-			go func() { defer func() { <-s.slots }(); s.serveH3Stream(conn, stream) }()
+			go func() { defer func() { <-s.slots }(); s.serveH3Stream(ctx, conn, stream) }()
 		default:
 			rejectH3Stream(stream)
 		}
@@ -201,7 +202,7 @@ func (s *Server) receiveH3Control(ctx context.Context, conn h3Connection) {
 	}
 }
 
-func (s *Server) serveH3Stream(conn h3Connection, stream h3Stream) {
+func (s *Server) serveH3Stream(drain context.Context, conn h3Connection, stream h3Stream) {
 	defer stream.CancelRead(0x100)
 	_ = stream.SetReadDeadline(time.Now().Add(s.config.ReadHeaderTimeout))
 	reader := bufio.NewReader(stream)
@@ -215,16 +216,23 @@ func (s *Server) serveH3Stream(conn h3Connection, stream h3Stream) {
 		stream.CancelWrite(0x10e)
 		return
 	}
-	var id [16]byte
-	if _, err = rand.Read(id[:]); err != nil {
-		stream.CancelWrite(0x102)
+	req.shutdown = drain.Done()
+	if code, err := s.respondH3(stream.Context(), conn.RemoteAddr().String(), conn.TLSState(), req, stream); err != nil {
+		stream.CancelWrite(code)
 		return
 	}
+	_ = stream.Close()
+}
+
+func (s *Server) respondH3(parent context.Context, remote string, state tls.ConnectionState, req *Request, stream h3SendStream) (uint64, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return 0x102, err
+	}
 	req.RequestID = hex.EncodeToString(id[:])
-	req.RemoteAddr = conn.RemoteAddr().String()
-	state := conn.TLSState()
+	req.RemoteAddr = remote
 	req.TLS, req.Secure = &state, true
-	ctx, cancel := context.WithTimeout(stream.Context(), s.config.HandlerTimeout)
+	ctx, cancel := context.WithTimeout(parent, s.config.HandlerTimeout)
 	defer cancel()
 	req.ctx = ctx
 	response := &Response{h3: stream, header: make(Header), config: s.config, head: req.Method == "HEAD", requestID: req.RequestID}
@@ -235,19 +243,17 @@ func (s *Server) serveH3Stream(conn h3Connection, stream h3Stream) {
 	if result.Err != nil {
 		s.report(result)
 		if response.Committed() {
-			stream.CancelWrite(0x102)
-			return
+			return 0x102, result.Err
 		}
 		response = &Response{h3: stream, header: make(Header), config: s.config, head: req.Method == "HEAD", requestID: req.RequestID}
 		response.header.Set("content-type", "application/json; charset=utf-8")
 		_ = response.WriteHeader(500)
 		_, _ = response.Write([]byte(requestError(500)))
 	}
-	if err = response.finish(); err != nil {
-		stream.CancelWrite(0x102)
-		return
+	if err := response.finish(); err != nil {
+		return 0x102, err
 	}
-	_ = stream.Close()
+	return 0, nil
 }
 
 func readH3Request(reader *bufio.Reader, cfg Config) (*Request, error) {
@@ -255,20 +261,27 @@ func readH3Request(reader *bufio.Reader, cfg Config) (*Request, error) {
 	if err != nil || kind != 1 {
 		return nil, ErrInvalidResponse
 	}
+	decode := qpack.NewDecoder().Decode(data)
+	return readBinaryRequest(cfg, func() (string, string, error) {
+		field, err := decode()
+		return field.Name, field.Value, err
+	})
+}
+
+func readBinaryRequest(cfg Config, decode func() (string, string, error)) (*Request, error) {
+	var err error
 	req := &Request{Header: make(Header), Trailer: make(Header), length: -1}
 	pseudo := map[string]string{}
 	regular := false
-	decode := qpack.NewDecoder().Decode(data)
 	size := 0
 	for n := 0; ; n++ {
-		field, err := decode()
+		name, value, err := decode()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
-		name, value := field.Name, field.Value
 		size += len(name) + len(value) + 32
 		if n >= cfg.MaxHeaderFields || size > cfg.MaxHeaderBytes || !validValue(value) || name != strings.ToLower(name) {
 			return nil, ErrInvalidResponse

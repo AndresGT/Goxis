@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 )
@@ -71,24 +72,57 @@ func (s *Server) ServeTLS(listener net.Listener, config *tls.Config) error {
 		return errors.New("engine: TLS config required")
 	}
 	c := nativeTLSConfig(config)
-	return s.Serve(tls.NewListener(listener, c))
+	if listener == nil {
+		return errors.New("engine: listener required")
+	}
+	return s.serve(tls.NewListener(listener, c), "TCP/TLS", false)
 }
 
 // Config callbacks cannot accidentally negotiate a protocol this engine cannot serve.
 func nativeTLSConfig(config *tls.Config) *tls.Config {
+	return tcpTLSConfig(config, false)
+}
+
+// ServeNegotiatedTLS offers HTTP/2 first, with HTTP/1.1 as the TCP fallback.
+func (s *Server) ServeNegotiatedTLS(listener net.Listener, config *tls.Config) error {
+	if listener == nil || config == nil {
+		return errors.New("engine: TCP listener and TLS config required")
+	}
+	return s.serve(tls.NewListener(listener, tcpTLSConfig(config, true)), "TCP/TLS", true)
+}
+
+func tcpTLSConfig(config *tls.Config, h2 bool) *tls.Config {
+	protocols := []string{"http/1.1"}
+	if h2 {
+		protocols = []string{"h2", "http/1.1"}
+	}
 	c := config.Clone()
-	c.NextProtos = []string{"http/1.1"}
+	c.NextProtos = protocols
 	if c.MinVersion < tls.VersionTLS12 {
 		c.MinVersion = tls.VersionTLS12
 	}
-	if original := config.GetConfigForClient; original != nil {
+	if original := config.GetConfigForClient; original != nil || h2 {
 		c.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			selected, err := original(hello)
-			if err != nil || selected == nil {
-				return selected, err
+			var selected *tls.Config
+			if original != nil {
+				var err error
+				selected, err = original(hello)
+				if err != nil {
+					return nil, err
+				}
+			}
+			protos := protocols
+			if h2 && !slices.Contains(hello.SupportedVersions, tls.VersionTLS13) {
+				protos = []string{"http/1.1"}
+			}
+			if selected == nil {
+				selected = c
 			}
 			copy := selected.Clone()
-			copy.NextProtos = []string{"http/1.1"}
+			if h2 && copy.MaxVersion != 0 && copy.MaxVersion < tls.VersionTLS13 {
+				protos = []string{"http/1.1"}
+			}
+			copy.NextProtos = protos
 			if copy.MinVersion < tls.VersionTLS12 {
 				copy.MinVersion = tls.VersionTLS12
 			}
@@ -99,6 +133,10 @@ func nativeTLSConfig(config *tls.Config) *tls.Config {
 }
 
 func (s *Server) Serve(listener net.Listener) error {
+	return s.serve(listener, "TCP", false)
+}
+
+func (s *Server) serve(listener net.Listener, transport string, h2 bool) error {
 	if listener == nil {
 		return errors.New("engine: listener required")
 	}
@@ -114,6 +152,10 @@ func (s *Server) Serve(listener net.Listener) error {
 	s.serving = true
 	s.listener = listener
 	s.mu.Unlock()
+	defer registerEndpoint(ActiveEndpoint{Protocol: "HTTP/1.1", Transport: transport, Address: listener.Addr().String()})()
+	if h2 {
+		defer registerEndpoint(ActiveEndpoint{Protocol: "HTTP/2", Transport: transport, Address: listener.Addr().String()})()
+	}
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -137,10 +179,10 @@ func (s *Server) Serve(listener net.Listener) error {
 		s.connections[state] = struct{}{}
 		s.wg.Add(1)
 		s.mu.Unlock()
-		go s.serveConnection(ctx, state)
+		go s.serveConnection(ctx, state, h2)
 	}
 }
-func (s *Server) serveConnection(ctx context.Context, state *connection) {
+func (s *Server) serveConnection(ctx context.Context, state *connection, h2 bool) {
 	conn := state.conn
 	defer func() {
 		state.cancel()
@@ -158,6 +200,15 @@ func (s *Server) serveConnection(ctx context.Context, state *connection) {
 		err := secure.HandshakeContext(handshake)
 		cancel()
 		if err != nil {
+			return
+		}
+		if h2 && secure.ConnectionState().NegotiatedProtocol == "h2" {
+			s.mu.Lock()
+			state.busy = true
+			s.mu.Unlock()
+			if err := s.runH2(ctx, secure, s.done); err != nil && ctx.Err() == nil {
+				s.report(ErrorEvent{Err: err})
+			}
 			return
 		}
 	}
@@ -231,6 +282,7 @@ func (s *Server) serveConnection(ctx context.Context, state *connection) {
 		}
 		requestCtx, cancel := context.WithTimeout(ctx, s.config.HandlerTimeout)
 		req.ctx = requestCtx
+		req.shutdown = s.done
 		response := newResponse(conn, writer, s.config, req.Method == "HEAD", req.close || n+1 == s.config.MaxRequestsPerConnection, req.RequestID)
 		if req.Secure && s.config.HTTP3Port != 0 {
 			response.header.Set("alt-svc", fmt.Sprintf(`h3=":%d"; ma=300`, s.config.HTTP3Port))

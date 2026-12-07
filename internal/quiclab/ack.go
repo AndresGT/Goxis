@@ -2,27 +2,52 @@ package quiclab
 
 import (
 	"bytes"
+	"sort"
 	"time"
 
 	"github.com/AndresGT/Goxis/internal/quicvarint"
 )
 
 const (
-	labProbeTimeout    = 80 * time.Millisecond
+	initialRTT         = 333 * time.Millisecond
+	clockGranularity   = time.Millisecond
 	labPacketThreshold = 3
 	maxLabPackets      = 2048
 )
 
 type ackRange struct{ first, last uint64 }
 
-func singleACK(pn uint64) []byte {
-	frame, _ := quicvarint.Append([]byte{2}, pn)
-	return append(frame, 0, 0, 0) // delay, additional range count, first range
+type ecnCounts struct{ ect0, ect1, ce uint64 }
+
+func (e *ecnCounts) received(mark byte) {
+	switch mark {
+	case 1:
+		e.ect1++
+	case 2:
+		e.ect0++
+	case 3:
+		e.ce++
+	}
+}
+
+func singleACK(pn uint64, marks ecnCounts) []byte {
+	kind := byte(2)
+	if marks != (ecnCounts{}) {
+		kind = 3
+	}
+	frame, _ := quicvarint.Append([]byte{kind}, pn)
+	frame = append(frame, 0, 0, 0)
+	if kind == 3 {
+		for _, count := range []uint64{marks.ect0, marks.ect1, marks.ce} {
+			frame, _ = quicvarint.Append(frame, count)
+		}
+	}
+	return frame
 }
 
 // parseACK accepts ACK frames with or without ECN counters. Every range must
 // refer to already sent packet numbers in the same packet number space.
-func parseACK(payload []byte, nextSent uint64) ([]ackRange, []byte, error) {
+func parseACK(payload []byte, nextSent uint64, counts *ecnCounts) ([]ackRange, []byte, error) {
 	r := bytes.NewReader(payload)
 	kind, err := quicvarint.Read(r)
 	if err != nil || (kind != 2 && kind != 3) {
@@ -60,8 +85,9 @@ func parseACK(payload []byte, nextSent uint64) ([]ackRange, []byte, error) {
 		ranges = append(ranges, ackRange{low, largest})
 	}
 	if kind == 3 {
-		for range 3 {
-			if _, err := quicvarint.Read(r); err != nil {
+		for _, count := range []*uint64{&counts.ect0, &counts.ect1, &counts.ce} {
+			*count, err = quicvarint.Read(r)
+			if err != nil {
 				return nil, nil, errPacket
 			}
 		}
@@ -69,31 +95,93 @@ func parseACK(payload []byte, nextSent uint64) ([]ackRange, []byte, error) {
 	return ranges, payload[len(payload)-r.Len():], nil
 }
 
+type rttEstimate struct {
+	latest, minimum, smoothed, variation time.Duration
+	firstSample                          time.Time
+}
+
+func (r *rttEstimate) observe(sample time.Duration) {
+	if sample <= 0 {
+		return
+	}
+	r.latest = sample
+	if r.minimum == 0 {
+		r.minimum, r.smoothed, r.variation = sample, sample, sample/2
+		return
+	}
+	r.minimum = min(r.minimum, sample)
+	// Initial and Handshake ACK delay is ignored.
+	delta := max(r.smoothed-sample, sample-r.smoothed)
+	r.variation = (3*r.variation + delta) / 4
+	r.smoothed = (7*r.smoothed + sample) / 8
+}
+
+func (r rttEstimate) pto(backoff uint8) time.Duration {
+	if r.minimum == 0 {
+		r.smoothed, r.variation = initialRTT, initialRTT/2
+	}
+	base := r.smoothed + max(4*r.variation, clockGranularity)
+	// The entire lab handshake has a five-second deadline.
+	return base << min(backoff, 6)
+}
+
 type cryptoFlight struct {
-	frame   []byte
-	latest  uint64
-	probeAt time.Time
-	acked   bool
+	frame       []byte
+	latest      uint64
+	transmitted bool
+	acked       bool
+}
+
+type sentCryptoPacket struct {
+	flight *cryptoFlight
+	at     time.Time
+	size   int
+	lost   bool
+	acked  bool
+	marked bool
 }
 
 type packetRecovery struct {
-	sent       map[uint64]*cryptoFlight
-	pending    []*cryptoFlight
-	seen       map[uint64]bool
-	largestAck uint64
+	sent                    map[uint64]sentCryptoPacket
+	pending                 []*cryptoFlight
+	seen                    map[uint64]bool
+	largestAck              uint64
+	lastSent                time.Time
+	blocked                 bool
+	marks, peerMarks        ecnCounts
+	markedSent, markedAcked uint64
+	ecnACKSeen              bool
+	ecnACKPN                uint64
 }
 
-func (r *packetRecovery) acknowledge(ranges []ackRange) {
-	r.largestAck = max(r.largestAck, ranges[0].last)
+func (r *packetRecovery) acknowledge(ranges []ackRange, now time.Time, estimate *rttEstimate, cc *congestion) bool {
+	largest := ranges[0].last
+	r.largestAck = max(r.largestAck, largest)
+	newlyAcked := false
 	for _, span := range ranges {
 		for pn := span.first; pn <= span.last; pn++ {
-			if flight := r.sent[pn]; flight != nil {
-				flight.acked = true
-				flight.frame = nil
+			packet, ok := r.sent[pn]
+			if !ok || packet.acked {
+				continue
 			}
+			packet.acked = true
+			r.sent[pn] = packet
+			newlyAcked = true
+			if !packet.lost && packet.size > 0 {
+				cc.acknowledged(packet.size, packet.at)
+			}
+			if pn == largest && !packet.lost {
+				if estimate.firstSample.IsZero() {
+					estimate.firstSample = now
+				}
+				estimate.observe(now.Sub(packet.at))
+			}
+			packet.flight.acked = true
+			packet.flight.frame = nil
 		}
 	}
 	r.pending = compactFlights(r.pending)
+	return newlyAcked
 }
 
 func compactFlights(pending []*cryptoFlight) []*cryptoFlight {
@@ -107,40 +195,196 @@ func compactFlights(pending []*cryptoFlight) []*cryptoFlight {
 	return keep
 }
 
-func (c *udpHandshake) recover(now time.Time) error {
-	for slot := range c.recovery {
-		r := &c.recovery[slot]
-		for _, flight := range r.pending {
-			if !flight.probeAt.IsZero() && now.Before(flight.probeAt) &&
-				r.largestAck < flight.latest+labPacketThreshold {
+func (r rttEstimate) lossDelay() time.Duration {
+	rtt := max(r.latest, r.smoothed)
+	if rtt == 0 {
+		rtt = initialRTT
+	}
+	return max(rtt+rtt/8, clockGranularity)
+}
+
+func (r *packetRecovery) detectLoss(now time.Time, delay time.Duration, cc *congestion) bool {
+	detected := false
+	for pn, packet := range r.sent {
+		if packet.lost || packet.acked || pn >= r.largestAck {
+			continue
+		}
+		if r.largestAck-pn < labPacketThreshold && now.Before(packet.at.Add(delay)) {
+			continue
+		}
+		detected = true
+		cc.lost(packet.size, packet.at, now)
+		packet.lost = true
+		updateMetrics(func(m *Metrics) { m.Lost++ })
+		r.sent[pn] = packet
+		if packet.flight.latest == pn {
+			packet.flight.transmitted = false
+		}
+	}
+	return detected
+}
+
+func (c *udpHandshake) lossDeadline() time.Time {
+	var earliest time.Time
+	delay := c.rtt.lossDelay()
+	for _, r := range c.recovery {
+		for pn, packet := range r.sent {
+			if packet.lost || packet.acked || pn >= r.largestAck {
 				continue
 			}
-			pn, err := c.writePacket(slot, flight.frame, true)
-			if err == errAmplification {
-				flight.probeAt = now.Add(labProbeTimeout)
-				break // Wait for more bytes or address validation.
+			due := packet.at.Add(delay)
+			if earliest.IsZero() || due.Before(earliest) {
+				earliest = due
 			}
-			if err != nil {
+		}
+	}
+	return earliest
+}
+
+func (c *udpHandshake) recover(now time.Time) error {
+	probeSlot, probeDeadline := c.probeDeadline()
+	c.pacingBlocked = false
+	probeDue := probeSlot >= 0 && !now.Before(probeDeadline) && c.lossDeadline().IsZero()
+	lossDetected := false
+	for slot := range c.recovery {
+		if c.recovery[slot].detectLoss(now, c.rtt.lossDelay(), &c.congestion) {
+			lossDetected = true
+		}
+	}
+	if lossDetected {
+		c.detectPersistentCongestion()
+	}
+	for slot := range c.recovery {
+		r := &c.recovery[slot]
+		if r.blocked {
+			continue
+		}
+		for _, flight := range r.pending {
+			probe := probeDue && slot == probeSlot
+			if flight.transmitted && !probe {
+				continue
+			}
+			pn, size, err := c.sendPacket(slot, flight.frame, true, probe)
+			switch err {
+			case errAmplification:
+				r.blocked = true
+				continue
+			case errCongested, errPaced:
+				continue
+			case nil:
+			default:
 				return err
 			}
 			if r.sent == nil {
-				r.sent = make(map[uint64]*cryptoFlight)
+				r.sent = make(map[uint64]sentCryptoPacket)
 			}
-			r.sent[pn] = flight
-			flight.latest = pn
-			flight.probeAt = now.Add(labProbeTimeout)
+			r.sent[pn] = sentCryptoPacket{flight: flight, at: now, size: size, marked: c.ecn}
+			c.congestion.sent(size)
+			if c.ecn {
+				r.markedSent++
+			}
+			rtt := c.rtt.smoothed
+			if rtt == 0 {
+				rtt = initialRTT
+			}
+			c.paceAt = now.Add(time.Duration(size) * rtt * 4 / (5 * time.Duration(c.congestion.window)))
+			r.lastSent = now
+			flight.latest, flight.transmitted = pn, true
+			if probe {
+				c.ptoCount++
+				probeDue = false
+			}
 		}
 	}
 	return nil
 }
 
-func (c *udpHandshake) nextProbe(deadline time.Time) time.Time {
+func (c *udpHandshake) probeDeadline() (int, time.Time) {
+	slot := -1
+	var earliest time.Time
+	for i, r := range c.recovery {
+		if len(r.pending) == 0 || r.lastSent.IsZero() || r.blocked {
+			continue
+		}
+		due := r.lastSent.Add(c.rtt.pto(c.ptoCount))
+		if slot < 0 || due.Before(earliest) {
+			slot, earliest = i, due
+		}
+	}
+	return slot, earliest
+}
+
+// Acknowledged or outstanding packets break a run across both spaces.
+func (c *udpHandshake) detectPersistentCongestion() {
+	if c.rtt.firstSample.IsZero() {
+		return
+	}
+	var packets []sentCryptoPacket
 	for _, r := range c.recovery {
-		for _, flight := range r.pending {
-			if flight.probeAt.Before(deadline) {
-				deadline = flight.probeAt
+		for _, p := range r.sent {
+			if !p.at.Before(c.rtt.firstSample) {
+				packets = append(packets, p)
 			}
 		}
 	}
-	return deadline
+	sort.Slice(packets, func(i, j int) bool {
+		if packets[i].at.Equal(packets[j].at) {
+			return (!packets[i].lost || packets[i].acked) && packets[j].lost && !packets[j].acked
+		}
+		return packets[i].at.Before(packets[j].at)
+	})
+	var first time.Time
+	for _, p := range packets {
+		if !p.lost || p.acked {
+			first = time.Time{}
+			continue
+		}
+		if first.IsZero() {
+			first = p.at
+		}
+		if first.After(c.persistentThrough) && p.at.Sub(first) >= 3*c.rtt.pto(0) {
+			c.congestion.window = minimumWindow
+			c.congestion.threshold = minimumWindow
+			c.congestion.credit = 0
+			c.persistentThrough = p.at
+			updateMetrics(func(m *Metrics) { m.Persistent++ })
+		}
+	}
+}
+
+func (c *udpHandshake) processECN(r *packetRecovery, ranges []ackRange, counts ecnCounts, ackPN uint64, now time.Time) {
+	if !c.ecn {
+		return
+	}
+	var latest time.Time
+	for _, span := range ranges {
+		for pn := span.first; pn <= span.last; pn++ {
+			p, ok := r.sent[pn]
+			if ok && p.marked && !p.acked {
+				r.markedAcked++
+				if p.at.After(latest) {
+					latest = p.at
+				}
+			}
+		}
+	}
+	if r.ecnACKSeen && ackPN <= r.ecnACKPN {
+		return
+	}
+	r.ecnACKSeen, r.ecnACKPN = true, ackPN
+	old := r.peerMarks
+	if counts.ect1 != 0 || counts.ect0+counts.ce < r.markedAcked ||
+		counts.ce > r.markedSent || counts.ect0 > r.markedSent-counts.ce || counts.ect0 < old.ect0 || counts.ce < old.ce {
+		c.ecn = false
+		updateMetrics(func(m *Metrics) { m.ECNDisabled++ })
+		return
+	}
+	r.peerMarks = counts
+	if counts.ce > old.ce {
+		if latest.IsZero() {
+			latest = r.lastSent
+		}
+		c.congestion.event(latest, now)
+		updateMetrics(func(m *Metrics) { m.CE += counts.ce - old.ce })
+	}
 }

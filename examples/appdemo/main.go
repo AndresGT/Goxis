@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/AndresGT/Goxis/internal/quiclab"
 )
 
 func main() {
@@ -41,6 +43,16 @@ func main() {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
 	log.Printf("Goxis escuchando en %s | rutas registradas: %d", listener.Addr(), app.RouteCount())
+
+	labCtx, stopLab := context.WithCancel(context.Background())
+	defer stopLab()
+	if os.Getenv("GOXIS_APPDEMO_QUIC_LAB") == "1" {
+		go func() {
+			if err := quiclab.RunLoopbackDemo(labCtx); err != nil && labCtx.Err() == nil {
+				log.Printf("Laboratorio QUIC: %v", err)
+			}
+		}()
+	}
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)

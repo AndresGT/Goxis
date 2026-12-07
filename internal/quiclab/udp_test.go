@@ -88,7 +88,7 @@ func TestUDPAmplificationLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := udpHandshake{server: true, received: 1200, sent: 3000, initialWrite: keys}
-	_, err = c.writePacket(0, []byte("hello"), true)
+	_, _, err = c.sendPacket(0, []byte("hello"), true, true)
 	if !errors.Is(err, errAmplification) {
 		t.Fatalf("amplification limit: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestUDPHandshakeCancellation(t *testing.T) {
 	}
 }
 
-func TestUDPHandshakeWithLossAndReordering(t *testing.T) {
+func TestUDPHandshakeWithVariableLatencyLossAndReordering(t *testing.T) {
 	open := func() *net.UDPConn {
 		s, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -127,21 +127,29 @@ func TestUDPHandshakeWithLossAndReordering(t *testing.T) {
 	clientSocket, serverSocket, relay := open(), open(), open()
 	clientAddr := clientSocket.LocalAddr().(*net.UDPAddr).AddrPort()
 	serverAddr := serverSocket.LocalAddr().(*net.UDPAddr).AddrPort()
+	ecn := enableECN(relay)
+	before := Snapshot()
 	relayAddr := relay.LocalAddr().(*net.UDPAddr).AddrPort()
 
-	type observed struct{ initialLoss, handshakeLoss, reordered bool }
+	type observed struct {
+		initialLoss, handshakeLoss, reordered bool
+		forwarded, ce                         int
+	}
 	relayDone := make(chan observed, 1)
 	go func() {
 		var result observed
 		defer func() { relayDone <- result }()
 		var held []byte
+		var heldMark byte
+		var oob [128]byte
 		var buf [2048]byte
 		for {
-			n, from, err := relay.ReadFromUDPAddrPort(buf[:])
+			n, oobN, _, from, err := relay.ReadMsgUDPAddrPort(buf[:], oob[:])
 			if err != nil {
 				return
 			}
 			wire := buf[:n]
+			mark := readECN(oob[:oobN])
 			packet, err := ParsePacket(wire, 0)
 			if err != nil || !packet.Long {
 				continue
@@ -156,16 +164,32 @@ func TestUDPHandshakeWithLossAndReordering(t *testing.T) {
 				continue
 			case from == serverAddr && packet.Type == 0 && n >= 1200 && !result.reordered && held == nil:
 				held = append([]byte(nil), wire...)
+				heldMark = mark
 				continue
-			case from == clientAddr && packet.Type == 2 && !result.handshakeLoss:
+			case from == clientAddr && packet.Type == 2 && n > 60 && !result.handshakeLoss:
 				result.handshakeLoss = true
 				continue
 			}
-			if _, err = relay.WriteToUDPAddrPort(wire, to); err != nil {
+			delays := [...]time.Duration{8 * time.Millisecond, 32 * time.Millisecond, 16 * time.Millisecond}
+			time.Sleep(delays[result.forwarded%len(delays)])
+			result.forwarded++
+			if mark == 2 && result.ce == 0 {
+				mark = 3
+				result.ce++
+			}
+			var control []byte
+			if ecn {
+				control = ecnControl(to.Addr(), mark)
+			}
+			if _, _, err = relay.WriteMsgUDPAddrPort(wire, control, to); err != nil {
 				return
 			}
 			if from == serverAddr && packet.Type == 2 && held != nil {
-				if _, err = relay.WriteToUDPAddrPort(held, to); err != nil {
+				var control []byte
+				if ecn {
+					control = ecnControl(to.Addr(), heldMark)
+				}
+				if _, _, err = relay.WriteMsgUDPAddrPort(held, control, to); err != nil {
 					return
 				}
 				held = nil
@@ -174,7 +198,7 @@ func TestUDPHandshakeWithLossAndReordering(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client, server := testHandshakes(t)
 	serverDone := make(chan error, 1)
@@ -183,8 +207,15 @@ func TestUDPHandshakeWithLossAndReordering(t *testing.T) {
 	serverErr := <-serverDone
 	_ = relay.Close()
 	result := <-relayDone
-	if clientErr != nil || serverErr != nil || !result.initialLoss || !result.handshakeLoss || !result.reordered {
+	if clientErr != nil || serverErr != nil || !result.initialLoss || !result.handshakeLoss || !result.reordered || result.forwarded < 3 {
 		t.Fatalf("client=%v server=%v relay=%+v", clientErr, serverErr, result)
+	}
+	after := Snapshot()
+	if ecn && (result.ce != 1 || after.CE <= before.CE) {
+		t.Fatalf("CE did not traverse UDP and ACK_ECN: relay=%+v before=%+v after=%+v", result, before, after)
+	}
+	if after.Paced <= before.Paced || after.Completed != before.Completed+2 {
+		t.Fatalf("missing pacing or completed telemetry: before=%+v after=%+v", before, after)
 	}
 	level := tls.QUICEncryptionLevelApplication
 	if client.WriteKeys[level] == nil || server.ReadKeys[level] == nil {

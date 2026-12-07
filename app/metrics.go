@@ -2,13 +2,15 @@ package goxis
 
 import (
 	"fmt"
-	"github.com/AndresGT/Goxis/engine"
 	"math"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AndresGT/Goxis/engine"
+	"github.com/AndresGT/Goxis/internal/quiclab"
 )
 
 const (
@@ -69,6 +71,7 @@ type methodMetric struct {
 }
 
 type panelRecommendation struct {
+	Route    string `json:"route,omitempty"`
 	Priority string `json:"priority"`
 	Method   string `json:"method"`
 	Title    string `json:"title"`
@@ -91,30 +94,32 @@ type metricsSnapshot struct {
 }
 
 type runtimeSnapshot struct {
-	CollectedAt         time.Time  `json:"collected_at"`
-	GoVersion           string     `json:"go_version"`
-	GOOS                string     `json:"goos"`
-	GOARCH              string     `json:"goarch"`
-	LogicalCPUs         int        `json:"logical_cpus"`
-	GOMAXPROCS          int        `json:"gomaxprocs"`
-	Goroutines          int        `json:"goroutines"`
-	HeapAllocBytes      uint64     `json:"heap_alloc_bytes"`
-	TotalAllocBytes     uint64     `json:"total_alloc_bytes"`
-	HeapInuseBytes      uint64     `json:"heap_inuse_bytes"`
-	HeapIdleBytes       uint64     `json:"heap_idle_bytes"`
-	HeapSysBytes        uint64     `json:"heap_sys_bytes"`
-	RuntimeSysBytes     uint64     `json:"runtime_sys_bytes"`
-	StackInuseBytes     uint64     `json:"stack_inuse_bytes"`
-	NextGCBytes         uint64     `json:"next_gc_bytes"`
-	NumGC               uint32     `json:"num_gc"`
-	LastGCPauseNS       uint64     `json:"last_gc_pause_ns"`
-	TotalGCPauseNS      uint64     `json:"total_gc_pause_ns"`
-	LastGCAt            *time.Time `json:"last_gc_at,omitempty"`
-	ReadHeaderTimeoutMS int64      `json:"http_read_header_timeout_ms"`
-	ReadTimeoutMS       int64      `json:"http_read_timeout_ms"`
-	WriteTimeoutMS      int64      `json:"http_write_timeout_ms"`
-	IdleTimeoutMS       int64      `json:"http_idle_timeout_ms"`
-	MaxHeaderBytes      int        `json:"http_max_header_bytes"`
+	Protocols           []engine.ActiveEndpoint `json:"protocols"`
+	QUICLab             quiclab.Metrics         `json:"quic_lab"`
+	CollectedAt         time.Time               `json:"collected_at"`
+	GoVersion           string                  `json:"go_version"`
+	GOOS                string                  `json:"goos"`
+	GOARCH              string                  `json:"goarch"`
+	LogicalCPUs         int                     `json:"logical_cpus"`
+	GOMAXPROCS          int                     `json:"gomaxprocs"`
+	Goroutines          int                     `json:"goroutines"`
+	HeapAllocBytes      uint64                  `json:"heap_alloc_bytes"`
+	TotalAllocBytes     uint64                  `json:"total_alloc_bytes"`
+	HeapInuseBytes      uint64                  `json:"heap_inuse_bytes"`
+	HeapIdleBytes       uint64                  `json:"heap_idle_bytes"`
+	HeapSysBytes        uint64                  `json:"heap_sys_bytes"`
+	RuntimeSysBytes     uint64                  `json:"runtime_sys_bytes"`
+	StackInuseBytes     uint64                  `json:"stack_inuse_bytes"`
+	NextGCBytes         uint64                  `json:"next_gc_bytes"`
+	NumGC               uint32                  `json:"num_gc"`
+	LastGCPauseNS       uint64                  `json:"last_gc_pause_ns"`
+	TotalGCPauseNS      uint64                  `json:"total_gc_pause_ns"`
+	LastGCAt            *time.Time              `json:"last_gc_at,omitempty"`
+	ReadHeaderTimeoutMS int64                   `json:"http_read_header_timeout_ms"`
+	ReadTimeoutMS       int64                   `json:"http_read_timeout_ms"`
+	WriteTimeoutMS      int64                   `json:"http_write_timeout_ms"`
+	IdleTimeoutMS       int64                   `json:"http_idle_timeout_ms"`
+	MaxHeaderBytes      int                     `json:"http_max_header_bytes"`
 }
 
 func snapshotRuntime(app *App) runtimeSnapshot {
@@ -130,6 +135,8 @@ func snapshotRuntime(app *App) runtimeSnapshot {
 		lastGC = &at
 	}
 	snapshot := runtimeSnapshot{
+		QUICLab:     quiclab.Snapshot(),
+		Protocols:   engine.ActiveEndpoints(),
 		CollectedAt: time.Now(), GoVersion: runtime.Version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH,
 		LogicalCPUs: runtime.NumCPU(), GOMAXPROCS: runtime.GOMAXPROCS(0), Goroutines: runtime.NumGoroutine(),
 		HeapAllocBytes: memory.HeapAlloc, TotalAllocBytes: memory.TotalAlloc, HeapInuseBytes: memory.HeapInuse,
@@ -176,6 +183,16 @@ func (m *requestMetrics) finish(detail requestRecord) {
 	}
 	m.total++
 	m.statusCount[statusClass(detail.Status)]++
+	m.addSample(detail)
+	callback := m.onUpdate
+	m.mu.Unlock()
+	if callback != nil {
+		callback()
+	}
+}
+
+// addSample appends a record while the caller owns the metrics.
+func (m *requestMetrics) addSample(detail requestRecord) {
 	duration := time.Duration(detail.DurationMS * float64(time.Millisecond))
 	item := requestSample{at: detail.Timestamp, duration: duration, status: detail.Status, route: detail.Route, group: detail.Group, detail: detail}
 	if m.length < len(m.samples) {
@@ -185,11 +202,6 @@ func (m *requestMetrics) finish(detail requestRecord) {
 	} else {
 		m.samples[m.start] = item
 		m.start = (m.start + 1) % len(m.samples)
-	}
-	callback := m.onUpdate
-	m.mu.Unlock()
-	if callback != nil {
-		callback()
 	}
 }
 
@@ -238,6 +250,7 @@ func (m *requestMetrics) snapshot() metricsSnapshot {
 	countsByMinute := make(map[int64]int, len(result.Timeline))
 	routeCounts := make(map[string]int)
 	byMethod := make(map[string][]requestSample)
+	byRoute := make(map[string][]requestSample)
 	durations := make([]float64, 0, m.length)
 	var durationSum float64
 	for i := 0; i < m.length; i++ {
@@ -254,6 +267,7 @@ func (m *requestMetrics) snapshot() metricsSnapshot {
 			method, _, ok := strings.Cut(sample.route, " ")
 			if ok {
 				byMethod[method] = append(byMethod[method], sample)
+				byRoute[sample.route] = append(byRoute[sample.route], sample)
 			}
 		}
 		bucketTime := sample.at.Truncate(time.Minute)
@@ -288,25 +302,14 @@ func (m *requestMetrics) snapshot() metricsSnapshot {
 		result.TopRoutes = result.TopRoutes[:5]
 	}
 	for method, samples := range byMethod {
-		item := methodMetric{Method: method, Requests: len(samples)}
-		latencies := make([]float64, 0, len(samples))
-		var total float64
-		for _, sample := range samples {
-			latency := float64(sample.duration) / float64(time.Millisecond)
-			latencies = append(latencies, latency)
-			total += latency
-			if sample.status >= 400 && sample.status < 500 {
-				item.ClientErrors++
-			}
-			if sample.status >= 500 {
-				item.ServerErrors++
-			}
+		result.Methods = append(result.Methods, summarizeMethod(method, samples))
+	}
+	for route, samples := range byRoute {
+		method, _, _ := strings.Cut(route, " ")
+		for _, recommendation := range methodRecommendations(summarizeMethod(method, samples)) {
+			recommendation.Route = route
+			result.Recommendations = append(result.Recommendations, recommendation)
 		}
-		sort.Float64s(latencies)
-		item.AverageMS = roundMetric(total / float64(len(samples)))
-		item.P95MS = roundMetric(latencies[int(math.Ceil(float64(len(latencies))*0.95))-1])
-		result.Methods = append(result.Methods, item)
-		result.Recommendations = append(result.Recommendations, methodRecommendations(item)...)
 	}
 	sort.Slice(result.Methods, func(i, j int) bool {
 		if result.Methods[i].Requests == result.Methods[j].Requests {
@@ -319,9 +322,30 @@ func (m *requestMetrics) snapshot() metricsSnapshot {
 		if priority[result.Recommendations[i].Priority] != priority[result.Recommendations[j].Priority] {
 			return priority[result.Recommendations[i].Priority] < priority[result.Recommendations[j].Priority]
 		}
-		return result.Recommendations[i].Method < result.Recommendations[j].Method
+		return result.Recommendations[i].Route < result.Recommendations[j].Route
 	})
 	return result
+}
+
+func summarizeMethod(method string, samples []requestSample) methodMetric {
+	item := methodMetric{Method: method, Requests: len(samples)}
+	latencies := make([]float64, 0, len(samples))
+	var total float64
+	for _, sample := range samples {
+		latency := float64(sample.duration) / float64(time.Millisecond)
+		latencies = append(latencies, latency)
+		total += latency
+		if sample.status >= 400 && sample.status < 500 {
+			item.ClientErrors++
+		}
+		if sample.status >= 500 {
+			item.ServerErrors++
+		}
+	}
+	sort.Float64s(latencies)
+	item.AverageMS = roundMetric(total / float64(len(samples)))
+	item.P95MS = roundMetric(latencies[int(math.Ceil(float64(len(latencies))*0.95))-1])
+	return item
 }
 
 func methodRecommendations(metric methodMetric) []panelRecommendation {

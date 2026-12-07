@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net/netip"
 )
 
 // CryptoData carries ordered TLS bytes at one encryption level. The lab caller
@@ -20,6 +21,7 @@ type Handshake struct {
 	ReadKeys, WriteKeys map[tls.QUICEncryptionLevel]*Keys
 	PeerParameters      []byte
 	Done                bool
+	peer                netip.AddrPort
 }
 
 func NewServerHandshake(config *tls.Config) *Handshake {
@@ -99,4 +101,15 @@ func (h *Handshake) events() ([]CryptoData, error) {
 			}
 		}
 	}
+}
+
+// TLSState returns the negotiated TLS parameters.
+func (h *Handshake) TLSState() tls.ConnectionState { return h.conn.ConnectionState() }
+
+// Peer returns the pinned UDP address once a peer is selected.
+func (h *Handshake) Peer() netip.AddrPort { return h.peer }
+
+// NewClientHandshake constructs an h3 client using the supplied trust settings.
+func NewClientHandshake(config *tls.Config) *Handshake {
+	return newHandshake(tls.QUICClient(&tls.QUICConfig{TLSConfig: labTLSConfig(config)}))
 }

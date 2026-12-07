@@ -16,7 +16,9 @@ import (
 // Flush streams the response using HTTP/1.1 chunked encoding or HTTP/3 frames.
 type Response struct {
 	h3        h3SendStream
+	h2        *h2ResponseWriter
 	header    Header
+	trailer   Header
 	status    int
 	started   bool
 	committed bool
@@ -36,7 +38,24 @@ type Response struct {
 func newResponse(conn net.Conn, wire *bufio.Writer, c Config, head, close bool, id string) *Response {
 	return &Response{header: make(Header), conn: conn, wire: wire, config: c, head: head, close: close, requestID: id}
 }
-func (w *Response) Header() Header  { return w.header }
+func (w *Response) Header() Header { return w.header }
+
+// SetTrailer sets one HTTP/2 response trailer, including after Flush.
+func (w *Response) SetTrailer(name, value string) error {
+	if w.finished {
+		return ErrResponseStarted
+	}
+	name = strings.ToLower(name)
+	if w.h2 == nil || !validH2Trailer(name, value) {
+		return ErrInvalidResponse
+	}
+	if w.trailer == nil {
+		w.trailer = make(Header)
+	}
+	w.trailer.Set(name, value)
+	return nil
+}
+
 func (w *Response) Started() bool   { return w.started }
 func (w *Response) Committed() bool { return w.committed }
 func (w *Response) Status() int {
@@ -82,6 +101,11 @@ func (w *Response) Write(data []byte) (int, error) {
 	}
 	if !w.streaming {
 		return w.buffer.Write(data)
+	}
+	if w.h2 != nil {
+		n, err := w.h2.write(data)
+		w.err = err
+		return n, err
 	}
 	if len(data) == 0 {
 		return 0, nil
@@ -187,6 +211,9 @@ func (w *Response) commit(streaming bool) error {
 	return err
 }
 func (w *Response) Flush() error {
+	if w.h2 != nil {
+		return w.h2.flush(w, false)
+	}
 	if w.h3 != nil {
 		return w.flushH3()
 	}

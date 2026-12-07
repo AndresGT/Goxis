@@ -3,10 +3,12 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"strings"
 	"time"
@@ -62,6 +64,8 @@ func (h Header) Del(name string)             { delete(h, strings.ToLower(name)) 
 // Request owns its bounded body bytes. RawTarget and URL.RawPath preserve target
 // information; the transport never cleans slashes or applies route normalization.
 type Request struct {
+	shutdown       <-chan struct{}
+	bodyReader     io.Reader
 	Method         string
 	RawTarget      string
 	URL            *url.URL
@@ -80,6 +84,19 @@ type Request struct {
 	expectContinue bool
 	trailerNames   map[string]bool
 }
+
+// BodyReader reads the request body. In HTTP/2 streaming mode Body is empty
+// and the reader is valid for the duration of the handler.
+func (r *Request) BodyReader() io.Reader {
+	if r.bodyReader != nil {
+		return r.bodyReader
+	}
+	return bytes.NewReader(r.Body)
+}
+
+// ShutdownStarted closes when the transport begins draining. Long-lived
+// handlers can return promptly while ordinary requests keep their context.
+func (r *Request) ShutdownStarted() <-chan struct{} { return r.shutdown }
 
 func (r *Request) Context() context.Context { return r.ctx }
 
@@ -127,6 +144,8 @@ type ErrorEvent struct {
 // Config uses zero as 'use default', never as 'unlimited'. Limits are per server.
 // HandlerTimeout cancels the request context; it cannot preempt application code.
 type Config struct {
+	// HTTP2StreamRequestBody enables incremental reads in ServeHTTP2Lab.
+	HTTP2StreamRequestBody bool
 	// HTTP3Port is the public UDP port advertised on HTTPS over TCP. Zero disables Alt-Svc.
 	HTTP3Port int
 	// HTTP3ShutdownTimeout bounds QUIC draining after ServeHTTP3 is canceled.

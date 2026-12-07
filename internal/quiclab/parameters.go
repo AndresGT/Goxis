@@ -17,12 +17,22 @@ func transportParameters(initial, original []byte) []byte {
 		data = append(data, original...)
 	}
 	// disable_active_migration
-	return append(data, 0x0c, 0)
+	data = append(data, 0x0c, 0)
+	for i, value := range []uint64{connectionWindow, streamWindow, streamWindow, streamWindow, streamCount, streamCount} {
+		encoded, _ := quicvarint.Append(nil, value)
+		data = append(data, byte(4+i), byte(len(encoded)))
+		data = append(data, encoded...)
+	}
+	return data
 }
 
 // validateTransportParameters checks the supported v1 parameters and binds
 // connection IDs advertised inside TLS to those observed on the wire.
 func validateTransportParameters(data, initial, original []byte) error {
+	return readTransportParameters(data, initial, original, nil)
+}
+
+func readTransportParameters(data, initial, original []byte, flow *flowLimits) error {
 	if len(data) > 65535 {
 		return errParameters
 	}
@@ -66,6 +76,9 @@ func validateTransportParameters(data, initial, original []byte) error {
 				(id == 8 || id == 9) && number > 1<<60 ||
 				id == 0x0a && number > 20 || id == 0x0b && number >= 1<<14 || id == 0x0e && number < 2 {
 				return errParameters
+			}
+			if flow != nil {
+				flow.set(id, number)
 			}
 		}
 	}

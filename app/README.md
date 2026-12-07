@@ -111,70 +111,53 @@ Al inicio de cada request, Goxis genera un ID aleatorio de 128 bits, ignora cual
 
 ### HTTPS sobre TCP y HTTP/3 sobre UDP
 
-Crea una sola aplicación para compartir rutas, middleware, métricas y panel
-entre los listeners. Añade `goxis.WithHTTP3Advertisement(8443)` junto a las
-opciones que ya usas en `goxis.New`. El puerto debe ser el UDP público y
-puede coincidir con el TCP. Usa un certificado válido para el nombre del
-origen en ambos listeners.
-
-Una vez configurada la aplicación y registradas las rutas, inicia los dos
-servidores. Este ejemplo usa un contexto `ctx` cancelable y un `tlsConfig`
-con el certificado ya cargado. Importa `context`, `errors`, `net`, `time`
-y `github.com/AndresGT/Goxis/engine`.
+Usa `RunTLS` para que los listeners compartan rutas, middleware, métricas y
+panel. El certificado y la clave deben corresponder al nombre del origen.
+Este ejemplo usa un contexto `ctx` cancelable e importa `crypto/tls`.
 
 ```go
-tcpServer, err := app.NewNativeServer()
+cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
 if err != nil {
     return err
 }
-listener, err := net.Listen("tcp", ":8443")
-if err != nil {
-    return err
-}
-defer listener.Close()
-
-tcpDone := make(chan error, 1)
-go func() {
-    err := tcpServer.ServeTLS(listener, tlsConfig)
-    if errors.Is(err, engine.ErrServerClosed) {
-        err = nil
-    }
-    tcpDone <- err
-}()
-
-quicCtx, cancelQUIC := context.WithCancel(ctx)
-defer cancelQUIC()
-udpDone := make(chan error, 1)
-go func() { udpDone <- app.RunHTTP3(quicCtx, ":8443", tlsConfig) }()
-
-var serveErr error
-select {
-case <-ctx.Done():
-case serveErr = <-tcpDone:
-    tcpDone = nil
-case serveErr = <-udpDone:
-    udpDone = nil
-}
-cancelQUIC() // GOAWAY y drenaje de solicitudes HTTP/3
-shutdownCtx, cancelTCP := context.WithTimeout(context.Background(), 10*time.Second)
-defer cancelTCP()
-shutdownErr := tcpServer.Shutdown(shutdownCtx)
-if shutdownErr != nil {
-    _ = tcpServer.Close()
-}
-if tcpDone != nil {
-    serveErr = errors.Join(serveErr, <-tcpDone)
-}
-if udpDone != nil {
-    serveErr = errors.Join(serveErr, <-udpDone)
-}
-return errors.Join(serveErr, shutdownErr, app.Close())
+app := goxis.New(goxis.WithHTTP3Advertisement(8443))
+defer app.Close()
+// Registra rutas y, si lo necesitas, configura el panel al crear la aplicación.
+return app.RunTLS(ctx, ":8443", &tls.Config{Certificates: []tls.Certificate{cert}})
 ```
 
-El panel conserva la URL y la cookie de sesión al cambiar de transporte.
-El flujo SSE puede reconectar si se interrumpe la conexión. Sigue la
-[verificación en navegador](../engine/README.md#verificación-en-navegador)
-para comprobar el anuncio, la consola del panel y el retorno a TCP.
+TCP ofrece HTTP/2 mediante ALPN con TLS 1.3 y admite HTTP/1.1. La opción
+`WithHTTP3Advertisement` hace que `RunTLS` arranque también HTTP/3 con
+`quic-go` y anuncie el puerto UDP público. En el ejemplo, TCP y UDP
+usan el mismo número de puerto. El cliente decide cuándo intentar QUIC.
+
+Para gestionar listeners por separado, usa `NewNativeServer` con
+`ServeNegotiatedTLS` para TCP y `RunHTTP3` para UDP. `ServeTLS` sirve
+HTTP/1.1 sobre TLS. La cancelación de `RunTLS` inicia el drenaje de ambos
+transportes, con un plazo de diez segundos. El panel conserva el mismo
+origen y su cookie al cambiar de transporte.
+
+### Verificar la negociación de RunTLS
+
+Con TCP y UDP activos para el mismo origen, usa un curl con HTTP/2 y HTTP/3
+y un certificado confiable para ese origen. Ejecuta dos veces el siguiente
+comando con la misma caché de Alt-Svc, inicialmente vacía.
+
+```sh
+curl --alt-svc alt-svc.cache --write-out '\nHTTP/%{http_version}\n' https://localhost:8443/api/health
+```
+
+La primera petición negocia HTTP/2 mediante ALPN y recibe Alt-Svc. La
+siguiente puede usar HTTP/3. Para verificar el retorno, interrumpe solo
+el tráfico UDP del cliente y repite con la misma caché. Usa `--http1.1`
+en una petición separada para comprobar la compatibilidad con HTTP/1.1.
+En el navegador, comprueba la columna **Protocolo** de la pestaña **Red**
+antes y después del corte de UDP.
+
+La prueba local de `RunTLS` obtuvo HTTP/2 → HTTP/3 → HTTP/2 con curl 8.23.0
+y Zen 1.25b. Un relé en loopback descartó UDP mientras mantuvo TCP disponible.
+Zen usó un perfil aislado con una CA local y la política QUIC para raíces
+locales habilitada. Ambos clientes mantuvieron la validación TLS.
 
 ## Panel local de administración
 
@@ -216,7 +199,18 @@ durante cinco segundos, sin un recolector en segundo plano.
 
 Las sugerencias son señales para investigar, no cambios automáticos: aparecen ante varios `5xx`, latencia p95 alta con muestra suficiente, proporción elevada de `4xx` o volumen sostenido por método. El texto propone qué revisar en lecturas (`GET`), escrituras (`POST`/`PUT`/`PATCH`) y borrados (`DELETE`), incluyendo `RateLimit`, `MaxConcurrent` y `QueueLimit` cuando hay volumen alto. Las cifras de método usan las muestras recientes que quepan en `MaxMetricSamples`; bajo tráfico extremo esa retención puede cubrir menos de cinco minutos.
 
+Las sugerencias evalúan cada ruta durante los últimos cinco minutos.
+Los avisos de 4xx y 5xx muestran los códigos más frecuentes de la ruta
+y comprobaciones concretas. **Ver ejemplo en logs** filtra los logs por
+el Request ID de una solicitud representativa. Los logs son el registro
+persistente y las métricas del panel usan una muestra en memoria.
+
 `LogFilePath` habilita persistencia local con rotación (10 MiB y cinco archivos por defecto). Al reiniciar, las líneas rotadas y actuales se cargan en el búfer reciente. Protege el archivo y las credenciales con permisos adecuados; en despliegues con varias instancias usa almacenamiento compartido externo. El panel comparte el host del API; para mantenerlo local, enlaza el listener a `127.0.0.1`.
+
+En **Rendimiento → Protocolos activos** se muestran los endpoints del
+proceso, con protocolo, transporte y dirección local. Los endpoints
+experimentales se identifican como **Laboratorio**. La lista usa los
+listeners registrados y se actualiza con la muestra periódica de SSE.
 
 ### Migración a tipos nativos
 
@@ -311,3 +305,7 @@ y ajustar el cuerpo JSON. El resultado muestra el estado HTTP, el tiempo hasta
 recibir cabeceras y una vista previa de hasta 64 KiB. El navegador cancela la
 espera después de 10 segundos. El formulario utiliza las rutas registradas
 de Goxis y está disponible con OpenAPI desactivado.
+
+Durante el apagado ordenado, el flujo SSE del panel observa la señal de
+drenaje del transporte y deja de publicar eventos. Las solicitudes
+ordinarias conservan su contexto hasta completar o alcanzar su plazo.

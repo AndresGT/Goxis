@@ -63,6 +63,17 @@ func TestAdminPanelRunsOnAppAndProtectsData(t *testing.T) {
 		t.Fatalf("dashboard response: %d %q", page.Code, page.Header().Get("Content-Type"))
 	}
 
+	logoPath := defaultAdminPanelPath + "/assets/goxis-neon-fox.png"
+	if strings.Count(page.Body.String(), logoPath) != 2 {
+		t.Fatal("dashboard should use the PNG for its logo and favicon")
+	}
+	logo := httptest.NewRecorder()
+	apptest.Handler(app.Dispatch, func(w *apptest.Writer) ResponseWriter { return w }).ServeHTTP(logo, httptest.NewRequest(http.MethodGet, logoPath, nil))
+	if logo.Code != http.StatusOK || logo.Header().Get("Content-Type") != "image/png" ||
+		!strings.HasPrefix(logo.Body.String(), "\x89PNG\r\n\x1a\n") {
+		t.Fatalf("invalid dashboard logo response: %d %s", logo.Code, logo.Header().Get("Content-Type"))
+	}
+
 	cookie := adminPanelCookie(t, app)
 	for _, test := range []struct {
 		auth bool
@@ -247,10 +258,19 @@ func TestAdminPanelSSEStreamsRequestUpdates(t *testing.T) {
 		t.Fatalf("status=%d content_type=%q", response.StatusCode, response.Header.Get("Content-Type"))
 	}
 	reader := bufio.NewReader(response.Body)
-	for _, expected := range []string{"metrics", "routes", "logs"} {
+	for _, expected := range []string{"metrics", "routes", "logs", "requests", "queues", "performance"} {
 		event := readAdminSSEEvent(t, reader)
 		if !strings.Contains(event, "event: "+expected) {
 			t.Fatalf("initial event %q, expected %q", event, expected)
+		}
+		if expected == "performance" {
+			if !strings.Contains(event, `"quic_lab":{"active":`) {
+				t.Fatalf("missing QUIC lab telemetry: %s", event)
+			}
+			endpoint := `"protocol":"HTTP/1.1","transport":"TCP","address":"` + listener.Addr().String() + `","laboratory":false`
+			if !strings.Contains(event, endpoint) {
+				t.Fatalf("missing active TCP endpoint: %s", event)
+			}
 		}
 	}
 
@@ -319,5 +339,24 @@ func TestAdminRouteExampleWithoutOpenAPI(t *testing.T) {
 
 	if !strings.Contains(adminPanelDocument, `id="route-example"`) {
 		t.Fatal("panel has no example container")
+	}
+}
+
+func TestRecommendationsEvaluateEachRoute(t *testing.T) {
+	m := newRequestMetrics(100)
+	now := time.Now()
+	for i := 0; i < 10; i++ {
+		m.finish(requestRecord{Timestamp: now, Method: "GET", Route: "GET /private", Status: 401})
+		m.finish(requestRecord{Timestamp: now, Method: "GET", Route: "GET /busy", Status: 503})
+	}
+	for i := 0; i < 60; i++ {
+		m.finish(requestRecord{Timestamp: now, Method: "GET", Route: "GET /latest", Status: 200})
+	}
+	found := map[string]bool{}
+	for _, r := range m.snapshot().Recommendations {
+		found[r.Route] = true
+	}
+	if len(found) != 2 || !found["GET /private"] || !found["GET /busy"] {
+		t.Fatalf("routes with suggestions: %v", found)
 	}
 }

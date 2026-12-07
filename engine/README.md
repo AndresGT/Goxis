@@ -154,12 +154,11 @@ No se crean goroutines de lectura especulativa para detectar ese caso.
 ServeTLS recibe un listener y una configuración de crypto/tls con certificados.
 Se clona la configuración, se exige al menos TLS 1.2 y el ALPN TCP es `http/1.1`,
 incluidas configuraciones elegidas por GetConfigForClient. TLS no se reimplementa.
-El listener TCP no soporta HTTP/2, HTTP/3, CONNECT, Upgrade/WebSocket, HTTP/1.0 ni uploads
-streaming en esta versión. No se promete compatibilidad con estos protocolos.
+`ServeNegotiatedTLS` añade ALPN `h2` para clientes TLS 1.3 y conserva HTTP/1.1 como alternativa. Los listeners de TCP y UDP se configuran por separado a nivel de motor.
 
 HTTP/3 usa un listener UDP separado, con framing y ciclo de vida propios.
 Ambos transportes comparten los tipos nativos de solicitud y respuesta y el
-despacho de aplicación. HTTP/2 queda fuera del soporte actual.
+despacho de aplicación. Consulta los [límites de HTTP/2](#http2-nativo).
 
 ## Verificación
 
@@ -192,11 +191,12 @@ UDP público. El motor añade `Alt-Svc: h3=":8443"; ma=300` a las respuestas
 HTTPS sobre TCP. El anuncio es opcional y el puerto puede ser distinto del
 puerto TCP. El certificado debe ser válido para el origen en ambos listeners.
 
-Arranca un servidor nativo con `app.NewNativeServer()` y llama a
-`tcpServer.ServeTLS(tcpListener, tlsConfig)` para servir HTTP/1.1. En paralelo,
-`app.RunHTTP3(ctx, ":8443", tlsConfig)` sirve las mismas rutas y middleware
-sobre QUIC. TCP y UDP pueden usar el mismo número de puerto. `app.Run`
-sirve HTTP sin TLS. Si usas directamente el motor, configura `engine.Config.HTTP3Port`.
+Para activar HTTP/3 junto con HTTPS por TCP, usa
+[`app.RunTLS`](../app/README.md#https-sobre-tcp-y-http3-sobre-udp). Si gestionas
+los listeners por separado, usa `ServeNegotiatedTLS` para HTTP/2 y HTTP/1.1 o
+`ServeTLS` para HTTP/1.1 sobre TLS, y ejecuta `RunHTTP3` en paralelo.
+`app.Run` sirve HTTP sin TLS. Si usas directamente el motor, configura
+`engine.Config.HTTP3Port` para emitir Alt-Svc.
 
 Al cancelar el contexto de HTTP/3, el listener deja de aceptar conexiones
 y cada conexión activa recibe GOAWAY en su stream de control. El servidor
@@ -219,6 +219,10 @@ quedan fuera del soporte actual. Los límites se aplican por servidor.
 
 
 ### Verificación en navegador
+
+Esta prueba usa `ServeTLS` para verificar el retorno a HTTP/1.1. Con
+`RunTLS`, el retorno verificado fue a HTTP/2. Consulta la
+[prueba de RunTLS](../app/README.md#verificar-la-negociación-de-runtls).
 
 1. Inicia TCP con TLS y UDP con QUIC para el mismo origen, activa
    `WithHTTP3Advertisement` y habilita el panel. En un perfil nuevo, abre
@@ -255,11 +259,11 @@ y [pruebas QUIC de Chromium](https://www.chromium.org/quic/playing-with-quic/).
 | --- | --- |
 | HTTP/1.1, TCP y TLS | HTTP/1.1 pertenece a Goxis. TCP y TLS usan `net` y `crypto/tls`. Se conservan para acceso directo y retorno cuando UDP falla. |
 | HTTP/3 y Alt-Svc | Goxis implementa frames, despacho y GOAWAY. Se mantienen el anuncio y la capa HTTP/3 durante el cambio de transporte. |
-| QUIC v1 sobre UDP | `quic-go` sigue activo detrás de un adaptador. Goxis ya codifica los varints de HTTP/3. Queda construir el transporte propio: paquetes y frames, conexión y protección de paquetes, integración TLS 1.3, streams, control de flujo, recuperación de pérdidas y congestión. TLS seguirá usando `crypto/tls`. |
+| QUIC v1 sobre UDP | `quic-go` sigue activo detrás de un adaptador. Goxis ya codifica los varints de HTTP/3. El transporte propio ya cubre handshake, protección de paquetes, recuperación, congestión y streams en laboratorio. El perfil activo sigue utilizando el adaptador de `quic-go`. |
 | QPACK | La compresión de cabeceras sigue usando `github.com/quic-go/qpack` con tabla estática. QPACK dinámico y sustituir esa biblioteca son trabajos independientes del transporte. |
 
 QUIC v1, TLS 1.3 y la capa HTTP/3 existente bastan como objetivo inicial de
-interoperabilidad. HTTP/2, QUIC v2, 0-RTT, las extensiones QUIC DATAGRAM y
+interoperabilidad. QUIC v2, 0-RTT, las extensiones QUIC DATAGRAM y
 WebTransport quedan fuera de esta migración. Referencias
 [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html),
 [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html) y
@@ -287,7 +291,167 @@ y sus identificadores de conexión. CRYPTO se reensambla por nivel, con un
 límite de 64 KiB por nivel y detección de solapamientos contradictorios.
 
 El listener HTTP/3 sigue usando `quic-go`. El laboratorio admite una conexión
-por socket, sin Retry, migración, ACK, retransmisión ni recuperación ante
-pérdidas. Los paquetes Handshake que llegan antes de disponer de sus claves
-se descartan. Siguen pendientes el ciclo completo de conexión, la actualización
-de claves, los streams y el control de congestión.
+por socket, con ACK separados para Initial y Handshake. Cada extremo retransmite los
+fragmentos CRYPTO pendientes con números de paquete nuevos al detectar que el mayor número confirmado supera al del
+paquete pendiente por al menos tres o al vencer el temporizador de sonda (PTO).
+El PTO parte de un RTT inicial de 333 ms y se recalcula con el RTT suavizado
+y su variación. Los espacios Initial y Handshake mantienen sus propios
+paquetes pendientes y comparten el estimador de RTT de la conexión. Una
+sonda sin confirmación produce retroceso exponencial.
+Los paquetes Handshake que llegan antes de disponer de sus claves se
+descartan y se recuperan por retransmisión. Ambos extremos mantienen el
+socket disponible brevemente tras confirmar su vuelo Handshake para responder
+a retransmisiones tardías.
+
+La prueba de loopback descarta el primer Initial del cliente y un paquete
+Handshake con CRYPTO, y entrega un Handshake del servidor antes de su Initial.
+El relé además alterna retardos de 8, 32 y 16 ms. El laboratorio envía ACK
+individuales y sondea con un fragmento CRYPTO. El umbral temporal usa 9/8 del mayor RTT entre el último y el suavizado,
+con un mínimo de 1 ms. Se aplica a paquetes anteriores al mayor confirmado
+en su espacio. El laboratorio comparte entre ambos espacios una ventana
+tipo NewReno, con arranque lento, crecimiento aditivo y reducción una vez
+por episodio de recuperación. Una sonda PTO puede superar la ventana,
+sujeta al límite de amplificación.
+
+El *pacing* programa los envíos CRYPTO según bytes, RTT y ventana. La
+congestión persistente reduce la ventana al mínimo cuando una secuencia de
+pérdidas sin ACK intermedio abarca tres PTO base. En Linux los sockets leen
+las marcas IP ECN y los ACK_ECN confirman CE. La señal CE reduce la ventana
+y la validación fallida desactiva el marcado para esa conexión. En otras
+plataformas el laboratorio continúa sin marcar ECN.
+
+La vista Rendimiento muestra los contadores de las sesiones de laboratorio
+ejecutadas en el mismo proceso del panel, además del RTT, la ventana y los
+bytes en vuelo de la última sesión que terminó. Ejecutar `go test` hace las
+mediciones en otro proceso. Quedan pendientes Retry, migración, actualización
+de claves.
+
+
+#### Streams 1-RTT de laboratorio
+
+`RunUDPStreams` intercambia mensajes completos con FIN en streams
+bidireccionales y unidireccionales. Los paquetes 1-RTT tienen su propio
+espacio de números y reutilizan el ACK, la recuperación y la ventana de
+congestión del laboratorio. El receptor reensambla por offset y entrega
+cuando están presentes todos los bytes hasta el tamaño final.
+
+Cada extremo anuncia crédito inicial para cuatro streams por tipo, 16 KiB
+por dirección de stream y 32 KiB acumulados por conexión. El emisor respeta
+los límites negociados y el receptor valida dirección, tamaño final y
+consumo acumulado, incluidos huecos de offsets. El laboratorio amplía crédito
+con MAX_DATA, MAX_STREAM_DATA y MAX_STREAMS. Las escrituras esperan crédito
+y se reanudan al recibir incrementos. STOP_SENDING cancela una dirección y
+provoca RESET_STREAM con el tamaño final establecido. El receptor contabiliza
+ese tamaño y libera el crédito correspondiente.
+
+El perfil limita cada dirección a 64 KiB, la conexión a 256 KiB y el total
+acumulado a 16 streams de cada tipo por iniciador. Entrega mensajes completos
+con FIN mediante callbacks y permite solicitar STOP_SENDING al recibir datos.
+Los frames de control usan ACK y recuperación 1-RTT.
+
+`go test ./internal/quiclab -run 'TestUDPStream|TestUDPDynamic|TestStreamFlow'`
+cubre el intercambio UDP, pérdida 1-RTT, ampliación de crédito y cancelación.
+El servidor HTTP/3 sigue utilizando `quic-go`.
+
+
+#### Lectura y escritura incrementales
+
+`StreamExchange.Produce` solicita fragmentos de hasta 900 bytes a la
+aplicación cuando ambas ventanas de envío tienen crédito. `Consume` recibe
+hasta 4 KiB contiguos por llamada y devuelve cuántos bytes aceptó. Una
+devolución de cero pausa el consumo y conserva el crédito pendiente. Los
+callbacks deben retornar pronto y el laboratorio los vuelve a consultar
+desde su ciclo UDP, aproximadamente cada milisegundo. Los ACK siguen
+procesándose durante la pausa. El perfil conserva los topes acumulados
+y un plazo de espera acotado tras completar las escrituras. El callback
+histórico `Receive` sigue disponible para intercambios de mensajes completos.
+
+`go test ./internal/quiclab -run TestUDPIncrementalSlowReader` comprueba
+que el productor se detiene en el límite inicial mientras el consumidor
+está pausado y que luego recibe los 48 000 bytes en orden.
+
+#### Prueba HTTP/3 sobre QUIC propio
+
+`go test ./engine -run TestNativeHTTP3OverLabQUIC -v` abre dos sockets UDP
+de loopback, negocia TLS y ALPN h3 y envía una solicitud POST con frames
+HEADERS y DATA. El puente de laboratorio usa el parser, middleware y
+serializador HTTP/3 del motor y devuelve la respuesta por el mismo stream.
+
+El puente procesa una solicitud completa tras FIN y limita la respuesta
+codificada a 64 KiB. El perfil de prueba usa QPACK estático y cubre el
+stream de solicitud y un stream de control unidireccional por extremo.
+SETTINGS abre el stream de control. Al señalar el cierre de laboratorio,
+GOAWAY anuncia el límite de IDs, se rechazan solicitudes nuevas y se
+espera la respuesta activa y sus ACK. El contexto fija el límite total
+de la sesión. El laboratorio procesa handlers concurrentes hasta
+`MaxConcurrentRequests`, con un máximo de 16 en este perfil. El stream de
+control sigue abierto durante el drenaje. Las solicitudes se admiten una
+vez recibido su FIN. La prueba con el cliente propio mantiene tres handlers
+activos, rechaza otro stream tras GOAWAY y libera las respuestas por turnos
+para verificar que la sesión espere por todas. El listener predeterminado sigue usando `quic-go`.
+
+
+### Interoperabilidad con curl y listener experimental
+
+`Server.ServeHTTP3Lab` admite un socket UDP de loopback y una configuración
+TLS. Cerrar su canal de apagado inicia GOAWAY. El perfil atiende una sesión
+de laboratorio acotada. Usa `ServeHTTP3` para el transporte predeterminado
+con `quic-go`.
+
+Ejecuta `go test ./engine -run 'TestCurlHTTP3OverLabQUIC|TestNativeHTTP3OverLabQUIC' -v`.
+La primera prueba usa curl con HTTP/3 y verifica el certificado y la respuesta
+mientras se inicia el drenaje. La segunda lee GOAWAY explícitamente y comprueba
+el rechazo de nuevas solicitudes y la entrega de las respuestas activas.
+
+### HTTP/2 nativo
+
+El codec interno lee y escribe frames binarios de RFC 9113 y valida el tamaño
+antes de reservar memoria. `Server.ServeHTTP2Lab` acepta una conexión TCP
+en loopback, negocia ALPN `h2` sobre TLS 1.3 y admite varios streams concurrentes.
+El laboratorio valida el prefacio, intercambia SETTINGS/ACK y responde PING.
+La cancelación después del prefacio envía GOAWAY. El método cierra el
+listener que recibe.
+
+El perfil decodifica HPACK con `golang.org/x/net/http2/hpack`, ya disponible
+en el proyecto, y admite HEADERS, CONTINUATION y DATA. Despacha al handler
+nativo y escribe la respuesta con HEADERS y DATA, respetando las ventanas
+de envío de conexión y stream. Los límites de cabeceras y cuerpo de Goxis
+también se aplican aquí. El laboratorio recibe el cuerpo completo en memoria por defecto.
+La respuesta se acumula hasta `Flush` o hasta que retorna el handler.
+Tras `Flush`, cada `Write` entrega fragmentos de hasta 16 KiB al escritor
+multiplexado y espera su envío según el crédito disponible. El resto de los
+streams conserva su capacidad de avanzar mientras haya crédito de conexión. El máximo simultáneo se anuncia por SETTINGS y se limita a 16 en laboratorio.
+Un stream sin crédito puede esperar mientras otros transmiten DATA. El perfil admite trailers de solicitud y respuesta mediante HEADERS finales.
+HTTP/1.1 y HTTP/3 conservan sus listeners.
+
+`go test ./engine -run 'TestHTTP2LabTLSSettings|TestHTTP2LabCurlRequest|TestHTTP2LabMultiplexesFlowControl' -v`
+verifica los frames de control y, con un curl compatible, un POST de 80 KiB
+con su respuesta sobre TCP/TLS y certificado verificado.
+
+
+Activa `engine.Config.HTTP2StreamRequestBody` al crear el servidor de
+laboratorio y lee el cuerpo con `ctx.Request.BodyReader()`. El handler
+empieza tras HEADERS y `Request.Body` queda vacío en ese modo. Los DATA
+quedan limitados por las ventanas de recepción y `MaxBodyBytes`. Cada
+lectura devuelve crédito a la conexión y al stream si sigue abierto.
+Al cerrar o cancelar un stream se devuelve a la conexión el crédito
+de los bytes descartados. Los handlers que requieren `Request.Body`
+pueden seguir usando el modo en memoria.
+
+La prueba `TestHTTP2LabSlowRequestReader` abre dos streams sobre la
+misma conexión TLS y verifica que el lento recibe crédito al leer
+mientras el otro completa su respuesta.
+
+
+En HTTP/2, los trailers de solicitud están disponibles en `Request.Trailer`
+después de que `BodyReader` devuelve EOF. En modo en memoria están listos
+al entrar al handler. Usa `Response.SetTrailer(nombre, valor)` para añadir
+un trailer de respuesta, incluso después de `Flush`. El motor lo envía
+en HEADERS finales con END_STREAM y aplica los límites de cabeceras.
+
+`ServeNegotiatedTLS` ofrece HTTP/2 para TLS 1.3 y HTTP/1.1 como
+alternativa. Usa `Shutdown` para enviar GOAWAY y completar los streams
+admitidos. Durante el drenaje, los streams nuevos reciben REFUSED_STREAM
+mientras la conexión siga abierta. `Close` fuerza el cierre.
+`ServeHTTP2LabGraceful` permite probar el drenaje con un canal de apagado
+separado del contexto. HTTP/2 conserva el alcance acotado de este motor.
