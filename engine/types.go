@@ -144,6 +144,8 @@ type ErrorEvent struct {
 // Config uses zero as 'use default', never as 'unlimited'. Limits are per server.
 // HandlerTimeout cancels the request context; it cannot preempt application code.
 type Config struct {
+	// Deprecated: QUIC is native by default. This field has no effect.
+	ExperimentalNativeQUIC bool
 	// HTTP2StreamRequestBody enables incremental reads in ServeHTTP2Lab.
 	HTTP2StreamRequestBody bool
 	// HTTP3Port is the public UDP port advertised on HTTPS over TCP. Zero disables Alt-Svc.

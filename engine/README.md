@@ -212,10 +212,13 @@ Para comprobar el descubrimiento, ejecuta dos veces
 `curl --alt-svc alt-svc.cache -w '%{http_version}\n' https://localhost:8443/health`
 con un curl que incluya HTTP/3.
 
-HTTP/3 es experimental. Usa `quic-go` para QUIC y `qpack` para cabeceras
-con tabla estática. Goxis controla los frames HTTP, las solicitudes, las
-respuestas y el despacho. QPACK dinámico, 0-RTT, WebTransport y trailers
-quedan fuera del soporte actual. Los límites se aplican por servidor.
+HTTP/3 usa QUIC y QPACK propios. Las solicitudes pueden usar la tabla dinámica,
+con un máximo de 4096 bytes y cuatro streams bloqueados por conexión. La
+configuración de cabeceras y concurrencia puede reducir esos máximos. Un
+stream bloqueado comparte el plazo de lectura de cabeceras. Las respuestas pueden usar referencias dinámicas si el cliente anuncia
+capacidad en SETTINGS. El encoder limita su tabla a 4096 bytes, respeta el
+límite de streams bloqueados del cliente y usa literales si no puede
+referenciar una entrada. Cookies y credenciales quedan fuera de la tabla. 0-RTT, WebTransport y trailers quedan fuera del soporte actual.
 
 
 ### Verificación en navegador
@@ -259,8 +262,8 @@ y [pruebas QUIC de Chromium](https://www.chromium.org/quic/playing-with-quic/).
 | --- | --- |
 | HTTP/1.1, TCP y TLS | HTTP/1.1 pertenece a Goxis. TCP y TLS usan `net` y `crypto/tls`. Se conservan para acceso directo y retorno cuando UDP falla. |
 | HTTP/3 y Alt-Svc | Goxis implementa frames, despacho y GOAWAY. Se mantienen el anuncio y la capa HTTP/3 durante el cambio de transporte. |
-| QUIC v1 sobre UDP | `quic-go` sigue activo detrás de un adaptador. Goxis ya codifica los varints de HTTP/3. El transporte propio ya cubre handshake, protección de paquetes, recuperación, congestión y streams en laboratorio. El perfil activo sigue utilizando el adaptador de `quic-go`. |
-| QPACK | La compresión de cabeceras sigue usando `github.com/quic-go/qpack` con tabla estática. QPACK dinámico y sustituir esa biblioteca son trabajos independientes del transporte. |
+| QUIC v1 sobre UDP | El listener usa el transporte QUIC propio para handshake, protección de paquetes, recuperación, congestión y streams. |
+| QPACK | Goxis implementa la tabla estática y las representaciones literales del RFC 9204. Reutiliza el códec Huffman de HPACK. La recepción de solicitudes admite referencias dinámicas y envía confirmaciones o cancelaciones por el stream del decoder. |
 
 QUIC v1, TLS 1.3 y la capa HTTP/3 existente bastan como objetivo inicial de
 interoperabilidad. QUIC v2, 0-RTT, las extensiones QUIC DATAGRAM y
@@ -290,7 +293,7 @@ veces los recibidos. Se comprueban los parámetros de transporte compatibles
 y sus identificadores de conexión. CRYPTO se reensambla por nivel, con un
 límite de 64 KiB por nivel y detección de solapamientos contradictorios.
 
-El listener HTTP/3 sigue usando `quic-go`. El laboratorio admite una conexión
+El laboratorio de handshake admite una conexión
 por socket, con ACK separados para Initial y Handshake. Cada extremo retransmite los
 fragmentos CRYPTO pendientes con números de paquete nuevos al detectar que el mayor número confirmado supera al del
 paquete pendiente por al menos tres o al vencer el temporizador de sonda (PTO).
@@ -351,7 +354,7 @@ Los frames de control usan ACK y recuperación 1-RTT.
 
 `go test ./internal/quiclab -run 'TestUDPStream|TestUDPDynamic|TestStreamFlow'`
 cubre el intercambio UDP, pérdida 1-RTT, ampliación de crédito y cancelación.
-El servidor HTTP/3 sigue utilizando `quic-go`.
+
 
 
 #### Lectura y escritura incrementales
@@ -388,15 +391,15 @@ de la sesión. El laboratorio procesa handlers concurrentes hasta
 control sigue abierto durante el drenaje. Las solicitudes se admiten una
 vez recibido su FIN. La prueba con el cliente propio mantiene tres handlers
 activos, rechaza otro stream tras GOAWAY y libera las respuestas por turnos
-para verificar que la sesión espere por todas. El listener predeterminado sigue usando `quic-go`.
+para verificar que la sesión espere por todas.
 
 
 ### Interoperabilidad con curl y listener experimental
 
 `Server.ServeHTTP3Lab` admite un socket UDP de loopback y una configuración
-TLS. Cerrar su canal de apagado inicia GOAWAY. El perfil atiende una sesión
-de laboratorio acotada. Usa `ServeHTTP3` para el transporte predeterminado
-con `quic-go`.
+TLS. Cerrar su canal de apagado inicia GOAWAY. El listener comparte un socket entre hasta 16 sesiones de laboratorio,
+según MaxConnections. Cada sesión conserva su plazo máximo de cinco segundos.
+El despacho usa el ID de destino y la dirección de origen. Usa `ServeHTTP3` para el transporte predeterminado.
 
 Ejecuta `go test ./engine -run 'TestCurlHTTP3OverLabQUIC|TestNativeHTTP3OverLabQUIC' -v`.
 La primera prueba usa curl con HTTP/3 y verifica el certificado y la respuesta
@@ -455,3 +458,59 @@ admitidos. Durante el drenaje, los streams nuevos reciben REFUSED_STREAM
 mientras la conexión siga abierta. `Close` fuerza el cierre.
 `ServeHTTP2LabGraceful` permite probar el drenaje con un canal de apagado
 separado del contexto. HTTP/2 conserva el alcance acotado de este motor.
+
+
+`go test ./engine -run TestCurlHTTP3LabSharedUDPPort -v` verifica dos clientes
+curl concurrentes sobre el mismo puerto. Tras salir el primero, el segundo
+completa su respuesta y reutiliza su conexión para otra petición HTTP/3.
+
+El listener QUIC propio anuncia IDs alternativos con NEW_CONNECTION_ID y
+registra cada ID en el socket compartido antes de anunciarlo. Las sesiones
+pueden cambiar el destino de paquetes 1-RTT. RETIRE_CONNECTION_ID quita
+el ID retirado del despacho y genera un sustituto dentro del límite del
+laboratorio. El laboratorio admite cambios del puerto UDP del par dentro de la misma IP
+de loopback. Un paquete 1-RTT autenticado abre una ruta candidata. El
+servidor envía PATH_CHALLENGE con un token aleatorio, bajo un presupuesto
+de amplificación por ruta, y cambia el destino al recibir el
+PATH_RESPONSE coincidente desde el puerto candidato. La prueba
+`TestUDPPortRebindingPreservesSession` cambia el puerto mediante un relé
+y comprueba que el segundo intercambio usa la misma sesión.
+La migración entre IP, la validación general de rutas y Stateless Reset
+siguen pendientes.
+
+`go test ./internal/quiclab -run 'TestConnectionID|TestRetiredCID' -v`
+comprueba el retiro con dos clientes en un puerto UDP y verifica que el
+ID retirado salga del registro. La prueba de curl comprueba la
+interoperabilidad del listener con la rotación habilitada.
+
+### QUIC propio en `app.RunTLS`
+
+`WithHTTP3Advertisement(puertoUDP)` activa HTTP/3 con el transporte QUIC
+propio y anuncia el puerto en `Alt-Svc`. HTTP/1.1 y HTTP/2 se negocian sobre
+TCP/TLS. `WithExperimentalNativeQUIC()` se conserva por compatibilidad de
+código fuente y ya no es necesaria. `ServeHTTP3` requiere un socket
+`*net.UDPConn`.
+
+El adaptador entrega bytes conforme la aplicación lee y limita la cola de
+escritura por stream. Los deadlines desbloquean operaciones pendientes y la
+cancelación se traduce en STOP_SENDING o RESET_STREAM. Una vez completado el
+handshake, la conexión usa el timeout de inactividad. Al apagar, `app.RunTLS`
+concede hasta dos segundos para enviar GOAWAY y drenar.
+
+El listener respeta `MaxConnections`. Los streams reutilizan crédito al
+terminar y el reensamblado descarta los bytes ya consumidos. El historial
+reciente de paquetes usa 4096 entradas por espacio para detectar duplicados
+sin conservar todos los paquetes de una sesión. Permanecen los límites HTTP
+de cuerpo, respuesta, handler e inactividad. QUIC actualiza las claves 1-RTT
+antes del límite de 2²³ paquetes cifrados por generación y conserva las
+claves de lectura anteriores durante tres PTO para admitir reordenamiento.
+HTTP/3 sigue almacenando el cuerpo de la solicitud antes de invocar el handler.
+
+El listener genera tokens de Stateless Reset con una clave
+aleatoria por listener. Responde a paquetes cortos sin sesión con un datagrama
+más pequeño y reconoce los tokens de IDs activos anunciados por el cliente.
+Los tokens dejan de ser válidos al reiniciar el listener. El cierre HTTP/3
+envía GOAWAY y permite completar solicitudes activas. El cierre QUIC local
+envía CONNECTION_CLOSE y puede repetirlo ante tráfico autenticado. Al recibir
+un cierre o un reset, el transporte drena sin responder durante tres PTO,
+salvo si termina antes la vida del socket.

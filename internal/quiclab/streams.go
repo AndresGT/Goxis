@@ -43,10 +43,12 @@ type StreamExchange struct {
 	// Stop maps incoming stream IDs to application error codes.
 	Stop  map[uint64]uint64
 	Reset func(id, code uint64)
+	live  *Connection
 }
 
 type streamDirection struct {
 	buffer         cryptoBuffer
+	base           uint64
 	highest        uint64
 	consumed       uint64
 	final          *uint64
@@ -75,6 +77,7 @@ type streamSession struct {
 	resetSent                map[uint64]bool
 	retired                  map[uint64]bool
 	outgoingDone             map[uint64]bool
+	closedStreams            [2][]ackRange
 }
 
 type flowLimits struct {
@@ -168,6 +171,9 @@ func (s *streamSession) pollsApplication() bool {
 
 func (s *streamSession) pollApplication() ([][]byte, error) {
 	var frames [][]byte
+	if s.plan.live != nil {
+		frames = s.plan.live.poll(s)
+	}
 	if s.plan.Poll != nil {
 		messages, done, err := s.plan.Poll()
 		if err != nil {
@@ -184,12 +190,12 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 			if !s.incremental(id) || d.delivered || d.stopped {
 				continue
 			}
-			end := min(uint64(d.buffer.next), d.consumed+4096)
+			end := min(d.base+uint64(d.buffer.next), d.consumed+4096)
 			fin := d.final != nil && end == *d.final
 			if end == d.consumed && !fin {
 				continue
 			}
-			data := d.buffer.data[d.consumed:end]
+			data := d.buffer.data[d.consumed-d.base : end-d.base]
 			n, err := s.plan.Consume(id, bytes.Clone(data), fin)
 			if err != nil {
 				return nil, err
@@ -198,6 +204,9 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 				return nil, errStreamState
 			}
 			d.consumed += uint64(n)
+			if s.plan.live != nil && d.consumed-d.base >= streamWindow/2 {
+				d.discardPrefix()
+			}
 			frames = append(frames, s.consumeCredit(id, d, uint64(n))...)
 			if fin && d.consumed == end {
 				d.delivered = true
@@ -219,9 +228,13 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 			keep = append(keep, w)
 			continue
 		}
-		room := min(min(limit, maxCryptoBytes)-w.offset, min(s.peer.connection, labConnectionBytes)-s.sentBytes, 900)
+		connLimit := s.peer.connection
+		if s.plan.live == nil {
+			limit, connLimit = min(limit, maxCryptoBytes), min(connLimit, labConnectionBytes)
+		}
+		room := min(limit-w.offset, connLimit-s.sentBytes, 900)
 		// At the hard byte cap a producer can still finish with an empty FIN.
-		if room == 0 && w.offset < maxCryptoBytes && s.sentBytes < labConnectionBytes {
+		if room == 0 && s.plan.live == nil && w.offset < maxCryptoBytes && s.sentBytes < labConnectionBytes {
 			keep = append(keep, w)
 			continue
 		}
@@ -229,7 +242,7 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if uint64(len(data)) > room || room == 0 && !fin {
+		if uint64(len(data)) > room || s.plan.live == nil && room == 0 && !fin {
 			return nil, errFlowControl
 		}
 		w.idle = len(data) == 0 && !fin
@@ -268,7 +281,10 @@ func (s *streamSession) consumeCredit(id uint64, d *streamDirection, n uint64) [
 	}
 	frames := s.releaseCredit(n)
 	if d.final == nil {
-		limit := min(d.consumed+streamWindow, maxCryptoBytes)
+		limit := min(d.consumed+streamWindow, quicvarint.Max)
+		if s.plan.live == nil {
+			limit = min(limit, maxCryptoBytes)
+		}
 		if limit > d.limit {
 			d.limit = limit
 			frames = append(frames, intsFrame(0x11, id, limit))
@@ -391,7 +407,10 @@ func (s *streamSession) retire(id uint64) [][]byte {
 	}
 	index := (id >> 1) & 1
 	s.retired[id] = true
-	if s.localCounts[index] >= labStreamCount {
+	if s.plan.live != nil {
+		s.forgetStream(id)
+	}
+	if s.localCounts[index] >= 1<<60 || s.plan.live == nil && s.localCounts[index] >= labStreamCount {
 		return nil
 	}
 	s.localCounts[index]++
@@ -417,6 +436,11 @@ func (s *streamSession) receive(payload []byte, kind uint64, r *bytes.Reader) ([
 			return nil, nil, errPacket
 		}
 	}
+	pos := len(payload) - r.Len()
+	rest := payload[pos+int(n):]
+	if s.streamClosed(id) {
+		return rest, nil, nil
+	}
 	d, err := s.direction(id)
 	if err != nil {
 		return nil, nil, err
@@ -428,9 +452,7 @@ func (s *streamSession) receive(payload []byte, kind uint64, r *bytes.Reader) ([
 	if err = s.account(d, end, kind&1 != 0); err != nil {
 		return nil, nil, err
 	}
-	pos := len(payload) - r.Len()
-	rest := payload[pos+int(n):]
-	if d.reset || s.dynamic && d.delivered {
+	if d.reset || d.stopped || s.dynamic && d.delivered {
 		return rest, nil, nil
 	}
 	if s.dynamic {
@@ -443,7 +465,8 @@ func (s *streamSession) receive(payload []byte, kind uint64, r *bytes.Reader) ([
 		}
 	}
 	oldNext := d.buffer.next
-	if _, err = d.buffer.add(offset, payload[pos:pos+int(n)]); err != nil {
+	skip := min(n, max(d.base, offset)-offset)
+	if _, err = d.buffer.add(max(offset, d.base)-d.base, payload[pos+int(skip):pos+int(n)]); err != nil {
 		return nil, nil, errStreamState
 	}
 	if s.incremental(id) {
@@ -485,10 +508,70 @@ func (s *streamSession) receive(payload []byte, kind uint64, r *bytes.Reader) ([
 }
 
 func (s *streamSession) releaseCredit(n uint64) [][]byte {
-	limit := min(s.localCredit+n, labConnectionBytes)
+	limit := min(s.localCredit+n, quicvarint.Max)
+	if s.plan.live == nil {
+		limit = min(limit, labConnectionBytes)
+	}
 	if limit == s.localCredit {
 		return nil
 	}
 	s.localCredit = limit
 	return [][]byte{intsFrame(0x10, limit)}
+}
+
+// Keep at most one receive window plus a consumed prefix between compactions.
+func (d *streamDirection) discardPrefix() {
+	n := int(d.consumed - d.base)
+	d.buffer.next -= n
+	d.buffer.data = d.buffer.data[:copy(d.buffer.data, d.buffer.data[n:])]
+	d.buffer.present = d.buffer.present[:copy(d.buffer.present, d.buffer.present[n:])]
+	d.base = d.consumed
+}
+
+// Closed stream numbers are coalesced into ranges. Gaps are bounded by the
+// peer's active stream credit, even if a low-numbered stream stays open.
+func (s *streamSession) streamClosed(id uint64) bool {
+	if s.plan.live == nil || s.local(id) {
+		return false
+	}
+	for _, span := range s.closedStreams[(id>>1)&1] {
+		if id/4 >= span.first && id/4 <= span.last {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *streamSession) forgetStream(id uint64) {
+	index, number := (id>>1)&1, id/4
+	ranges := s.closedStreams[index]
+	first := 0
+	for first < len(ranges) && ranges[first].last+1 < number {
+		first++
+	}
+	merged := ackRange{number, number}
+	last := first
+	for last < len(ranges) && ranges[last].first <= merged.last+1 {
+		merged.first = min(merged.first, ranges[last].first)
+		merged.last = max(merged.last, ranges[last].last)
+		last++
+	}
+	if first == last {
+		ranges = append(ranges, ackRange{})
+		copy(ranges[first+1:], ranges[first:])
+	} else {
+		copy(ranges[first+1:], ranges[last:])
+		ranges = ranges[:len(ranges)-(last-first-1)]
+	}
+	ranges[first] = merged
+	s.closedStreams[index] = ranges
+	delete(s.incoming, id)
+	delete(s.sent, id)
+	delete(s.sendLimits, id)
+	delete(s.sendFinal, id)
+	delete(s.resetSent, id)
+	delete(s.retired, id)
+	delete(s.outgoingDone, id)
+	delete(s.opened, id)
+	s.plan.live.forget(id)
 }

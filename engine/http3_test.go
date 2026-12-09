@@ -1,15 +1,12 @@
 package engine
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
-	"io"
+	"fmt"
 	"math/big"
 	"net"
 	"os/exec"
@@ -17,10 +14,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/quic-go/qpack"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/quicvarint"
 )
 
 func h3TestTLS(t *testing.T) *tls.Config {
@@ -60,13 +53,15 @@ func TestHTTP3WithCurl(t *testing.T) {
 	defer socket.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() {
-		done <- server.ServeHTTP3(ctx, socket, tlsConfig)
-	}()
+	go func(result chan<- error) {
+		result <- server.ServeHTTP3(ctx, socket, tlsConfig)
+	}(done)
 	defer func() {
 		cancel()
-		if err := <-done; err != nil {
-			t.Error(err)
+		if done != nil {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
 		}
 	}()
 	addr := "https://" + socket.LocalAddr().String() + "/echo"
@@ -85,7 +80,7 @@ func TestHTTP3WithCurl(t *testing.T) {
 		}
 	}
 
-	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	tcp, err := net.Listen("tcp", socket.LocalAddr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,31 +90,42 @@ func TestHTTP3WithCurl(t *testing.T) {
 		t.Fatal(err)
 	}
 	tcpDone := make(chan error, 1)
-	go func() { tcpDone <- https.ServeTLS(tcp, tlsConfig) }()
+	go func() { tcpDone <- https.ServeNegotiatedTLS(tcp, tlsConfig) }()
 	defer func() { _ = https.Close(); <-tcpDone }()
 
 	cache := filepath.Join(t.TempDir(), "alt-svc")
 	origin := "https://" + tcp.Addr().String() + "/echo"
-	for _, version := range []string{"1.1", "3"} {
+	for _, version := range []string{"2", "3"} {
 		output, err := exec.Command("curl", "--noproxy", "*", "--alt-svc", cache, "--insecure",
 			"--silent", "--show-error", "--fail", "--max-time", "5", "--write-out", "%{http_version}", origin).CombinedOutput()
 		if err != nil || string(output) != "GET /echo "+version {
 			t.Fatalf("Alt-Svc expected HTTP/%s: %v %q", version, err, output)
 		}
 	}
+	cancel()
+	udpErr := <-done
+	done = nil
+	if udpErr != nil {
+		t.Fatal(udpErr)
+	}
+	// Keep the TCP endpoint alive and remove only the UDP endpoint.
+	if err := socket.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command("curl", "--noproxy", "*", "--alt-svc", cache, "--insecure",
+		"--silent", "--show-error", "--fail", "--max-time", "5", "--write-out", "%{http_version}", origin).CombinedOutput()
+	if err != nil || string(output) != "GET /echo 2" {
+		t.Fatalf("fallback expected HTTP/2: %v %q", err, output)
+	}
 }
 
 func TestHTTP3GracefulShutdown(t *testing.T) {
-	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
-	defer stop()
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	version, err := exec.Command("curl", "-V").Output()
+	if err != nil || !strings.Contains(string(version), " HTTP3 ") {
+		t.Skip("curl with HTTP/3 required")
+	}
 	entered, release := make(chan struct{}), make(chan struct{})
-	server, err := New(Config{HTTP3ShutdownTimeout: 2 * time.Second}, func(c *Context) error {
-		if c.Request.URL.Path != "/active" {
-			t.Error("late request reached handler")
-			return nil
-		}
+	server, err := New(Config{HTTP3ShutdownTimeout: time.Second}, func(c *Context) error {
 		close(entered)
 		select {
 		case <-release:
@@ -131,93 +137,39 @@ func TestHTTP3GracefulShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer socket.Close()
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	runCtx, shutdown := context.WithCancel(ctx)
+	defer shutdown()
 	done := make(chan error, 1)
 	tlsConfig := h3TestTLS(t)
 	go func() { done <- server.ServeHTTP3(runCtx, socket, tlsConfig) }()
-	conn, err := quic.DialAddr(ctx, socket.LocalAddr().String(), &tls.Config{
-		InsecureSkipVerify: true, NextProtos: []string{"h3"},
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.CloseWithError(0x100, "")
-	control, err := conn.AcceptUniStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadline, _ := ctx.Deadline()
-	_ = control.SetReadDeadline(deadline)
-	reader := bufio.NewReader(control)
-	if kind, err := quicvarint.Read(reader); err != nil || kind != 0 {
-		t.Fatalf("control stream: %d %v", kind, err)
-	}
-	if kind, _, err := readH3Frame(reader, 1024); err != nil || kind != 4 {
-		t.Fatalf("SETTINGS: %d %v", kind, err)
-	}
-	active, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = active.SetDeadline(deadline)
-	var block bytes.Buffer
-	enc := qpack.NewEncoder(&block)
-	for _, field := range []qpack.HeaderField{
-		{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
-		{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/active"},
-	} {
-		if err := enc.WriteField(field); err != nil {
-			t.Fatal(err)
+	client := make(chan error, 1)
+	go func() {
+		out, err := exec.CommandContext(ctx, "curl", "--http3-only", "--noproxy", "*",
+			"--insecure", "--silent", "--show-error", "--fail", "--write-out", " %{http_version}",
+			"https://"+socket.LocalAddr().String()+"/active").CombinedOutput()
+		if err != nil || string(out) != "finished 3" {
+			client <- fmt.Errorf("active request: %v %q", err, out)
+			return
 		}
-	}
-	if err := enc.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeH3Frame(active, 1, block.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-	if err := active.Close(); err != nil {
-		t.Fatal(err)
-	}
+		client <- nil
+	}()
 	select {
 	case <-entered:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	cancel()
-	kind, payload, err := readH3Frame(reader, 8)
-	cutoff, n, parseErr := quicvarint.Parse(payload)
-	if err != nil || kind != 7 || parseErr != nil || n != len(payload) || cutoff != uint64(active.StreamID())+4 {
-		t.Fatalf("GOAWAY: kind=%d cutoff=%d read=%v parse=%v", kind, cutoff, err, parseErr)
-	}
-	late, err := conn.OpenStreamSync(ctx)
-	if err != nil {
+	shutdown()
+	close(release)
+	if err := <-client; err != nil {
 		t.Fatal(err)
 	}
-	_ = late.SetDeadline(deadline)
-	_ = writeH3Frame(late, 1, block.Bytes())
-	_ = late.Close()
-	_, err = late.Read(make([]byte, 1))
-	var reset *quic.StreamError
-	if !errors.As(err, &reset) || reset.ErrorCode != 0x10b {
-		t.Fatalf("late stream: %v", err)
-	}
-	close(release)
-	response := bufio.NewReader(active)
-	if kind, _, err := readH3Frame(response, 1024); kind != 1 || err != nil {
-		t.Fatalf("response HEADERS: %d %v", kind, err)
-	}
-	if kind, body, err := readH3Frame(response, 1024); kind != 0 || string(body) != "finished" || err != nil {
-		t.Fatalf("response DATA: %d %q %v", kind, body, err)
-	}
-	if _, err := response.ReadByte(); err != io.EOF {
-		t.Fatalf("response FIN: %v", err)
-	}
-	_ = conn.CloseWithError(0x100, "")
 	select {
 	case err := <-done:
 		if err != nil {

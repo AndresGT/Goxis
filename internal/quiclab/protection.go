@@ -22,9 +22,11 @@ var errPacket = errors.New("quiclab: invalid packet")
 
 // Keys holds the AEAD and header protection keys for one direction and level.
 type Keys struct {
-	aead cipher.AEAD
-	iv   []byte
-	mask func([]byte) [5]byte
+	aead   cipher.AEAD
+	iv     []byte
+	mask   func([]byte) [5]byte
+	suite  uint16
+	secret []byte
 }
 
 func expand(h func() hash.Hash, secret []byte, label string, size int) ([]byte, error) {
@@ -82,7 +84,7 @@ func TrafficKeys(suite uint16, secret []byte) (*Keys, error) {
 	if err != nil {
 		return nil, err
 	}
-	k := &Keys{iv: iv}
+	k := &Keys{iv: iv, suite: suite, secret: append([]byte(nil), secret...)}
 	if suite == tls.TLS_CHACHA20_POLY1305_SHA256 {
 		k.aead, err = chacha20poly1305.New(key)
 		k.mask = func(sample []byte) (mask [5]byte) {
@@ -158,8 +160,17 @@ func (k *Keys) Seal(header, payload []byte, pn uint64) ([]byte, error) {
 // Open authenticates a single packet. expected is the next expected number in
 // this packet number space, or zero before receiving any packet.
 func (k *Keys) Open(wire []byte, offset int, expected uint64) ([]byte, uint64, []byte, error) {
+	header, pn, err := k.unprotect(wire, offset, expected)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	payload, err := k.openPayload(wire, header, pn)
+	return header, pn, payload, err
+}
+
+func (k *Keys) unprotect(wire []byte, offset int, expected uint64) ([]byte, uint64, error) {
 	if offset < 1 || offset > len(wire)-20 || expected > MaxPacketNumber+1 {
-		return nil, 0, nil, errPacket
+		return nil, 0, errPacket
 	}
 	mask := k.mask(wire[offset+4 : offset+20])
 	first := wire[0] ^ (mask[0] & headerMask(wire[0]))
@@ -173,21 +184,26 @@ func (k *Keys) Open(wire []byte, offset int, expected uint64) ([]byte, uint64, [
 	}
 	pn := reconstructPacketNumber(truncated, pnLen, expected)
 	if pn > MaxPacketNumber {
-		return nil, 0, nil, errPacket
+		return nil, 0, errPacket
 	}
+	return header, pn, nil
+}
+
+func (k *Keys) openPayload(wire, header []byte, pn uint64) ([]byte, error) {
 	nonce := k.nonce(pn)
 	payload, err := k.aead.Open(nil, nonce[:], wire[len(header):], header)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, err
 	}
+	first := header[0]
 	reserved := byte(0x18)
 	if first&0x80 != 0 {
 		reserved = 0x0c
 	}
 	if first&reserved != 0 {
-		return nil, 0, nil, errPacket
+		return nil, errPacket
 	}
-	return header, pn, payload, nil
+	return payload, nil
 }
 
 func reconstructPacketNumber(truncated uint64, length int, expected uint64) uint64 {

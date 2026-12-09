@@ -18,6 +18,12 @@ func WithHTTP3Advertisement(port int) Option {
 	return func(app *App) { app.http3Port = port }
 }
 
+// WithExperimentalNativeQUIC is retained for source compatibility.
+// Deprecated: QUIC is native by default.
+func WithExperimentalNativeQUIC() Option {
+	return func(*App) {}
+}
+
 // NewNativeServer uses engine for HTTP transport. Existing handlers and middleware
 // receive compatibility types at the application boundary.
 func (app *App) NewNativeServer() (*engine.Server, error) {
@@ -28,7 +34,8 @@ func (app *App) NewNativeServer() (*engine.Server, error) {
 		return nil, fmt.Errorf("goxis: application configuration failed: %w", startupErr)
 	}
 	native := engine.Config{
-		ReadHeaderTimeout: cfg.ReadHeaderTimeout, ReadBodyTimeout: cfg.ReadTimeout,
+		HTTP3ShutdownTimeout: 2 * time.Second,
+		ReadHeaderTimeout:    cfg.ReadHeaderTimeout, ReadBodyTimeout: cfg.ReadTimeout,
 		WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout,
 		MaxHeaderBytes: cfg.MaxHeaderBytes, HTTP3Port: http3Port,
 	}

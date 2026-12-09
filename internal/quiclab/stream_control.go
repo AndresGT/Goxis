@@ -12,6 +12,13 @@ func (s *streamSession) control(kind uint64, r *bytes.Reader) ([][]byte, error) 
 		return nil, errPacket
 	}
 	switch kind {
+	case 0x14, 0x16, 0x17: // DATA_BLOCKED, STREAMS_BLOCKED
+		return nil, nil
+	case 0x15: // STREAM_DATA_BLOCKED
+		if _, err := quicvarint.Read(r); err != nil {
+			return nil, errPacket
+		}
+		return nil, nil
 	case 0x10:
 		s.peer.connection = max(s.peer.connection, value)
 	case 0x12, 0x13:
@@ -28,6 +35,9 @@ func (s *streamSession) control(kind uint64, r *bytes.Reader) ([][]byte, error) 
 		if err != nil {
 			return nil, errPacket
 		}
+		if s.streamClosed(value) {
+			return nil, nil
+		}
 		if s.local(value) && !s.opened[value] || !s.local(value) && (value&2 != 0 || s.incoming[value] == nil && (kind != 0x11 || value/4 >= s.localCounts[0])) {
 			return nil, errStreamState
 		}
@@ -40,6 +50,9 @@ func (s *streamSession) control(kind uint64, r *bytes.Reader) ([][]byte, error) 
 		}
 		s.resetSent[value] = true
 		s.writesDelete(value)
+		if s.plan.live != nil {
+			s.plan.live.peerStop(value, n)
+		}
 		frames := [][]byte{intsFrame(4, value, n, s.sendFinal[value])}
 		return append(frames, s.retire(value)...), nil
 	case 4:
@@ -50,6 +63,9 @@ func (s *streamSession) control(kind uint64, r *bytes.Reader) ([][]byte, error) 
 		final, err := quicvarint.Read(r)
 		if err != nil {
 			return nil, errPacket
+		}
+		if s.streamClosed(value) {
+			return nil, nil
 		}
 		d, err := s.direction(value)
 		if err != nil {

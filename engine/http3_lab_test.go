@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AndresGT/Goxis/internal/qpack"
 	"github.com/AndresGT/Goxis/internal/quiclab"
-	"github.com/quic-go/qpack"
 )
 
 func TestNativeHTTP3OverLabQUIC(t *testing.T) {
@@ -76,20 +76,15 @@ func TestNativeHTTP3OverLabQUIC(t *testing.T) {
 	}
 	request := func(body string) []byte {
 		t.Helper()
-		var headers, wire bytes.Buffer
-		enc := qpack.NewEncoder(&headers)
+		var wire bytes.Buffer
+		headers := []byte{0, 0}
 		for _, field := range []qpack.HeaderField{
 			{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "https"},
 			{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/echo"},
 		} {
-			if err := enc.WriteField(field); err != nil {
-				t.Fatal(err)
-			}
+			headers = qpack.Append(headers, field)
 		}
-		if err := enc.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := writeH3Frame(&wire, 1, headers.Bytes()); err != nil {
+		if err := writeH3Frame(&wire, 1, headers); err != nil {
 			t.Fatal(err)
 		}
 		if err := writeH3Frame(&wire, 0, []byte(body)); err != nil {
@@ -180,7 +175,7 @@ func checkLabReply(t *testing.T, reply quiclab.StreamMessage, want string) {
 		t.Fatalf("stream=%d frame=%d err=%v", reply.ID, kind, err)
 	}
 	fields := make(map[string]string)
-	decode := qpack.NewDecoder().Decode(block)
+	decode := qpack.Decode(block)
 	for {
 		field, err := decode()
 		if err == io.EOF {
@@ -289,5 +284,100 @@ func TestCurlHTTP3OverLabQUIC(t *testing.T) {
 	serverErr := <-done
 	if err != nil || serverErr != nil || string(out) != "lab-ok 3 200" {
 		t.Fatalf("curl=%v output=%q server=%v", err, out, serverErr)
+	}
+}
+
+func TestCurlHTTP3LabSharedUDPPort(t *testing.T) {
+	version, err := exec.Command("curl", "-V").Output()
+	if err != nil || !strings.Contains(string(version), " HTTP3 ") {
+		t.Skip("curl with HTTP/3 required")
+	}
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	before := quiclab.Snapshot()
+	shutdown := make(chan struct{})
+	started := make(chan string, 3)
+	releaseA, releaseB := make(chan struct{}), make(chan struct{})
+	server, err := New(Config{MaxConnections: 2}, func(c *Context) error {
+		path := c.Request.URL.Path
+		started <- path
+		var release <-chan struct{}
+		switch path {
+		case "/a":
+			release = releaseA
+		case "/b":
+			release = releaseB
+		case "/again":
+			return c.Text(200, path)
+		default:
+			return c.Text(404, "missing")
+		}
+		select {
+		case <-release:
+			return c.Text(200, path)
+		case <-c.Request.Context().Done():
+			return c.Request.Context().Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := h3TestTLS(t)
+	cert := filepath.Join(t.TempDir(), "cert.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: config.Certificates[0].Certificate[0]}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.ServeHTTP3Lab(ctx, socket, config, shutdown) }()
+	base := "https://localhost:" + strconv.Itoa(socket.LocalAddr().(*net.UDPAddr).Port)
+	type result struct {
+		out string
+		err error
+	}
+	client := func(paths ...string) <-chan result {
+		results := make(chan result, 1)
+		args := []string{"--http3-only", "--noproxy", "*", "--cacert", cert, "--silent", "--show-error", "--fail", "--write-out", " %{http_version} %{http_code} %{num_connects}\n"}
+		for _, path := range paths {
+			args = append(args, base+path)
+		}
+		go func() {
+			out, err := exec.CommandContext(ctx, "curl", args...).CombinedOutput()
+			results <- result{string(out), err}
+		}()
+		return results
+	}
+	a, b := client("/a"), client("/b", "/again")
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case path := <-started:
+			seen[path] = true
+		case <-ctx.Done():
+			t.Fatal("curl clients did not overlap")
+		}
+	}
+	if !seen["/a"] || !seen["/b"] {
+		t.Fatal(seen)
+	}
+	close(releaseA)
+	if r := <-a; r.err != nil || r.out != "/a 3 200 1\n" {
+		t.Fatalf("client A: %+v", r)
+	}
+	close(releaseB)
+	if r := <-b; r.err != nil || r.out != "/b 3 200 1\n/again 3 200 0\n" {
+		t.Fatalf("client B: %+v", r)
+	}
+	close(shutdown)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	after := quiclab.Snapshot()
+	if after.CIDRotated-before.CIDRotated < 2 {
+		t.Fatalf("expected independent CID rotation: before=%+v after=%+v", before, after)
 	}
 }

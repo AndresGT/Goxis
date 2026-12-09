@@ -17,13 +17,13 @@ func RegisterDemoRoutes(api *goxis.Group) error {
 		{Method: goxis.GET, Path: "/member", Handler: memberRoute, Protected: true, RateLimit: 5, MaxConcurrent: 4, QueueLimit: 12},
 		{Method: goxis.POST, Path: "/ejemplo", Handler: publicRoute, RateLimit: 50, MaxConcurrent: 10, QueueLimit: 100},
 		{Method: goxis.GET, Path: "/rate-limited", Handler: publicRoute, RateLimit: 2},
-		{Method: goxis.GET, Path: "/queued", Handler: slowRoute, MaxConcurrent: 1, QueueLimit: 1},
+		{Method: goxis.GET, Path: "/queued", Handler: slowRoute, MaxConcurrent: 2, QueueLimit: 2},
 	})
 }
 
 func slowRoute(ctx *goxis.Context) error {
 	select {
-	case <-time.After(3 * time.Second):
+	case <-time.After(750 * time.Millisecond):
 		return ctx.JSON(engine.StatusOK, map[string]any{"route": "queued", "message": "Handler completado."})
 	case <-ctx.Request.Context().Done():
 		return ctx.Request.Context().Err()

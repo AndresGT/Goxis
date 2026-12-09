@@ -66,7 +66,7 @@ func newRequestQueue(concurrency, waiting int) *requestQueue {
 	return &requestQueue{admitted: make(chan struct{}, concurrency+waiting), running: make(chan struct{}, concurrency)}
 }
 
-func (q *requestQueue) acquire(ctx context.Context, onChange func()) (func(), queueAdmission) {
+func (q *requestQueue) acquire(ctx context.Context, onChange func()) (func(), queueAdmission, time.Duration) {
 	select {
 	case q.admitted <- struct{}{}:
 	default:
@@ -76,13 +76,15 @@ func (q *requestQueue) acquire(ctx context.Context, onChange func()) (func(), qu
 		if onChange != nil {
 			onChange()
 		}
-		return nil, queueRejected
+		return nil, queueRejected, 0
 	}
 	if onChange != nil {
 		onChange()
 	}
+	started := time.Now()
 	select {
 	case q.running <- struct{}{}:
+		wait := time.Since(started)
 		if onChange != nil {
 			onChange()
 		}
@@ -95,7 +97,7 @@ func (q *requestQueue) acquire(ctx context.Context, onChange func()) (func(), qu
 					onChange()
 				}
 			})
-		}, queueAdmitted
+		}, queueAdmitted, wait
 	case <-ctx.Done():
 		<-q.admitted
 		q.mu.Lock()
@@ -104,7 +106,7 @@ func (q *requestQueue) acquire(ctx context.Context, onChange func()) (func(), qu
 		if onChange != nil {
 			onChange()
 		}
-		return nil, queueCanceled
+		return nil, queueCanceled, time.Since(started)
 	}
 }
 

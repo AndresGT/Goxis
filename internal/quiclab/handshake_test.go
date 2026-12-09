@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func testHandshakes(t *testing.T) (*Handshake, *Handshake) {
+func testTLSConfigs(t *testing.T) (*tls.Config, *tls.Config) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -33,11 +33,13 @@ func testHandshakes(t *testing.T) (*Handshake, *Handshake) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
-	server := NewServerHandshake(&tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}})
-	client := newHandshake(tls.QUICClient(&tls.QUICConfig{TLSConfig: &tls.Config{
-		MinVersion: tls.VersionTLS13, NextProtos: []string{"h3"}, ServerName: "lab.test", RootCAs: roots,
-	}}))
-	return client, server
+	return &tls.Config{ServerName: "lab.test", RootCAs: roots}, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}}
+}
+
+func testHandshakes(t *testing.T) (*Handshake, *Handshake) {
+	t.Helper()
+	client, server := testTLSConfigs(t)
+	return NewClientHandshake(client), NewServerHandshake(server)
 }
 
 func TestProtectedTLSHandshake(t *testing.T) {

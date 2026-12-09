@@ -4,6 +4,10 @@ import "sync"
 
 // Metrics describes only the in-process UDP laboratory.
 type Metrics struct {
+	KeyUpdates    uint64  `json:"key_updates"`
+	PathChanges   uint64  `json:"path_changes"`
+	CIDRetired    uint64  `json:"cid_retired"`
+	CIDRotated    uint64  `json:"cid_rotated"`
 	Active        uint64  `json:"active"`
 	Completed     uint64  `json:"completed"`
 	Failed        uint64  `json:"failed"`

@@ -35,6 +35,9 @@ type requestRecord struct {
 	Path       string    `json:"path"`
 	Status     int       `json:"status"`
 	DurationMS float64   `json:"duration_ms"`
+	QueueMS    float64   `json:"queue_ms"`
+	HandlerMS  float64   `json:"handler_ms"`
+	HandlerRan bool      `json:"handler_ran"`
 	ClientIP   string    `json:"client_ip"`
 	RequestID  string    `json:"request_id"`
 }
@@ -307,6 +310,9 @@ func (m *requestMetrics) snapshot() metricsSnapshot {
 	for route, samples := range byRoute {
 		method, _, _ := strings.Cut(route, " ")
 		for _, recommendation := range methodRecommendations(summarizeMethod(method, samples)) {
+			if recommendation.Title == latencyRecommendationTitle {
+				addLatencyBreakdown(&recommendation, samples)
+			}
 			recommendation.Route = route
 			result.Recommendations = append(result.Recommendations, recommendation)
 		}
@@ -352,28 +358,28 @@ func methodRecommendations(metric methodMetric) []panelRecommendation {
 	recommendations := make([]panelRecommendation, 0, 3)
 	if metric.ServerErrors >= 2 {
 		recommendations = append(recommendations, panelRecommendation{
-			Priority: "alta", Method: metric.Method, Title: "Revisar respuestas 5xx",
+			Priority: "alta", Method: metric.Method, Title: "Reducir fallos 5xx",
 			Evidence: fmt.Sprintf("%d de %d solicitudes de este método terminaron en 5xx en los últimos 5 min.", metric.ServerErrors, metric.Requests),
 			Review:   methodErrorReview(metric.Method),
 		})
 	}
 	if metric.Requests >= 5 && metric.P95MS >= 1000 {
 		recommendations = append(recommendations, panelRecommendation{
-			Priority: "media", Method: metric.Method, Title: "Revisar latencia de respuesta",
+			Priority: "media", Method: metric.Method, Title: latencyRecommendationTitle,
 			Evidence: fmt.Sprintf("p95 %.0f ms y media %.0f ms en %d solicitudes recientes.", metric.P95MS, metric.AverageMS, metric.Requests),
 			Review:   methodLatencyReview(metric.Method),
 		})
 	}
 	if metric.Requests >= 10 && float64(metric.ClientErrors)/float64(metric.Requests) >= 0.3 {
 		recommendations = append(recommendations, panelRecommendation{
-			Priority: "baja", Method: metric.Method, Title: "Revisar respuestas 4xx",
+			Priority: "baja", Method: metric.Method, Title: "Reducir rechazos 4xx",
 			Evidence: fmt.Sprintf("%d de %d solicitudes recientes devolvieron 4xx.", metric.ClientErrors, metric.Requests),
-			Review:   "Revisa validaciones, autenticación, permisos y el cliente que consume estas rutas; confirma que los 4xx sean esperados.",
+			Review:   "Aplica la acción del código más frecuente en la muestra y mide si disminuyen los rechazos de esta ruta.",
 		})
 	}
 	if metric.Requests >= 300 {
 		recommendations = append(recommendations, panelRecommendation{
-			Priority: "baja", Method: metric.Method, Title: "Validar límites de capacidad",
+			Priority: "baja", Method: metric.Method, Title: "Ajustar capacidad para horas pico",
 			Evidence: fmt.Sprintf("%d solicitudes de este método en los últimos 5 min.", metric.Requests),
 			Review:   methodCapacityReview(metric.Method),
 		})
@@ -381,48 +387,78 @@ func methodRecommendations(metric methodMetric) []panelRecommendation {
 	return recommendations
 }
 
+const latencyRecommendationTitle = "Reducir el tiempo de respuesta"
+
+// Use the observed request at the total p95 rank so the component times
+// describe the same request, rather than unrelated phase percentiles.
+func addLatencyBreakdown(rec *panelRecommendation, samples []requestSample) {
+	ranked := append([]requestSample(nil), samples...)
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].duration < ranked[j].duration })
+	sample := ranked[int(math.Ceil(float64(len(ranked))*0.95))-1].detail
+	if !sample.HandlerRan {
+		rec.Review = "Genera solicitudes que lleguen al handler para medir dónde se concentra la latencia."
+		return
+	}
+	other := max(0, sample.DurationMS-sample.QueueMS-sample.HandlerMS)
+	rec.Evidence += fmt.Sprintf(" En la solicitud del p95: cola %.0f ms, handler %.0f ms y resto %.0f ms.", sample.QueueMS, sample.HandlerMS, other)
+	switch {
+	case other > max(sample.QueueMS, sample.HandlerMS):
+		rec.Review = "Reduce el tiempo previo o posterior al handler. Mide autenticación y middleware por separado y optimiza el paso más lento."
+	case sample.QueueMS >= sample.HandlerMS*1.05 && sample.QueueMS > 0:
+		rec.Review = "Reduce la espera en cola. Escalona las ráfagas del cliente o aumenta MaxConcurrent si la ruta y sus dependencias tienen capacidad."
+	case sample.HandlerMS >= sample.QueueMS*1.05:
+		rec.Review = "Reduce el tiempo del handler. Mide sus operaciones y acorta primero la más lenta."
+	default:
+		rec.Review = "La cola y el handler aportan tiempos similares. Acorta primero el handler para liberar antes cada turno y reducir ambos tiempos."
+	}
+}
+
+func durationMS(duration time.Duration) float64 {
+	return roundMetric(float64(duration) / float64(time.Millisecond))
+}
+
 func methodCapacityReview(method string) string {
 	switch method {
 	case "GET", "HEAD":
-		return "Si las rutas son públicas o dependen de recursos limitados, revisa RateLimit y el costo de lectura; configura límites por ruta según la capacidad real."
+		return "Fija RateLimit según el volumen que la ruta pueda atender sin degradar el p95."
 	case "POST":
-		return "Si las rutas crean trabajo costoso, revisa RateLimit, MaxConcurrent y QueueLimit para proteger dependencias y evitar acumulación."
+		return "Limita las creaciones simultáneas con MaxConcurrent y acota la espera con QueueLimit."
 	case "PUT", "PATCH":
-		return "Si estas actualizaciones compiten por los mismos registros, revisa RateLimit, MaxConcurrent y QueueLimit junto con los bloqueos de base de datos."
+		return "Si varias escrituras compiten por el mismo registro, reduce MaxConcurrent para aliviar la contención."
 	case "DELETE":
-		return "Si el borrado es costoso, revisa RateLimit y concurrencia; limita la cola para que las cascadas no saturen la base de datos."
+		return "Acota la concurrencia de borrado y fija un QueueLimit que evite acumular operaciones costosas."
 	default:
-		return "Revisa RateLimit, MaxConcurrent y QueueLimit de las rutas de mayor tráfico frente a la capacidad de sus dependencias."
+		return "Fija RateLimit y MaxConcurrent a partir de una prueba de carga y acota la espera con QueueLimit."
 	}
 }
 
 func methodLatencyReview(method string) string {
 	switch method {
 	case "GET", "HEAD":
-		return "Revisa consultas e índices de lectura, tamaño de las respuestas y uso de caché; comprueba también las dependencias llamadas por estas rutas."
+		return "Separa la espera en cola del tiempo del handler. Si domina el handler, pagina las lecturas grandes y añade índices a los filtros que provocan escaneos."
 	case "POST":
-		return "Revisa validaciones, transacciones y llamadas externas; mueve trabajo no esencial a una cola cuando sea seguro hacerlo."
+		return "Saca las llamadas externas no esenciales del camino de respuesta y procésalas en segundo plano."
 	case "PUT", "PATCH":
-		return "Revisa consultas de actualización, bloqueos y duración de transacciones; verifica si el handler realiza trabajo externo en línea."
+		return "Acorta la transacción y ejecuta las llamadas externas fuera de ella para liberar antes los bloqueos."
 	case "DELETE":
-		return "Revisa cascadas, limpieza y bloqueos en base de datos; considera separar tareas de borrado pesado en un trabajo en segundo plano."
+		return "Divide las limpiezas grandes en lotes y procesa las cascadas costosas en segundo plano."
 	default:
-		return "Revisa el handler, las dependencias externas y la configuración de concurrencia/colas de las rutas más lentas."
+		return "Mide por separado la cola, el handler y sus dependencias. Reduce primero el tramo que más aporta al p95."
 	}
 }
 
 func methodErrorReview(method string) string {
 	switch method {
 	case "GET", "HEAD":
-		return "Correlaciona las rutas de lectura con los logs de error y revisa timeouts de base de datos, caché y dependencias externas."
+		return "Agrupa los fallos por causa usando el ID de solicitud y corrige primero la dependencia que más 5xx provoca."
 	case "POST":
-		return "Revisa fallos de validación interna, transacciones y servicios externos; confirma que los reintentos no dupliquen operaciones."
+		return "Revierte las transacciones fallidas y añade claves de idempotencia para que los reintentos no dupliquen operaciones."
 	case "PUT", "PATCH":
-		return "Inspecciona errores de persistencia, conflictos de concurrencia y transacciones parciales en las rutas de actualización."
+		return "Revierte las escrituras parciales y devuelve 409 cuando la actualización choque con una versión más reciente."
 	case "DELETE":
-		return "Revisa restricciones, dependencias y errores de cascada; comprueba que la operación sea reintentable de forma segura."
+		return "Traduce las restricciones de borrado a 409 y haz idempotente la operación si el cliente puede reintentar."
 	default:
-		return "Correlaciona los 5xx con los logs del handler y revisa límites de tiempo, dependencias y capacidad de la cola."
+		return "Agrupa los 5xx por causa mediante el ID de solicitud y corrige primero el fallo más frecuente."
 	}
 }
 
@@ -448,7 +484,7 @@ func (app *App) requestRecord(request *engine.Request, status int, duration time
 	return requestRecord{
 		Timestamp: time.Now(), Method: request.Method, Route: route, Group: group,
 		Path: safeRequestURI(request.URL), Status: status,
-		DurationMS: roundMetric(float64(duration) / float64(time.Millisecond)),
+		DurationMS: durationMS(duration),
 		ClientIP:   remoteIP(request.RemoteAddr), RequestID: request.RequestID,
 	}
 }

@@ -264,7 +264,7 @@ func TestAdminPanelSSEStreamsRequestUpdates(t *testing.T) {
 			t.Fatalf("initial event %q, expected %q", event, expected)
 		}
 		if expected == "performance" {
-			if !strings.Contains(event, `"quic_lab":{"active":`) {
+			if !strings.Contains(event, `"quic_lab":{`) {
 				t.Fatalf("missing QUIC lab telemetry: %s", event)
 			}
 			endpoint := `"protocol":"HTTP/1.1","transport":"TCP","address":"` + listener.Addr().String() + `","laboratory":false`
@@ -358,5 +358,31 @@ func TestRecommendationsEvaluateEachRoute(t *testing.T) {
 	}
 	if len(found) != 2 || !found["GET /private"] || !found["GET /busy"] {
 		t.Fatalf("routes with suggestions: %v", found)
+	}
+}
+
+func TestLatencyRecommendationUsesPhasesOfP95Request(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		queue, handler float64
+		want           string
+	}{
+		{"queue", 4000, 1800, "Reduce la espera en cola"},
+		{"handler", 500, 5300, "Reduce el tiempo del handler"},
+		{"similar", 2950, 3000, "aportan tiempos similares"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			samples := make([]requestSample, 20)
+			for i := range samples {
+				samples[i] = requestSample{duration: time.Second}
+			}
+			samples[0] = requestSample{duration: 10 * time.Second, detail: requestRecord{DurationMS: 10000, HandlerMS: 10000, HandlerRan: true}}
+			samples[1] = requestSample{duration: 6 * time.Second, detail: requestRecord{DurationMS: 6000, QueueMS: tc.queue, HandlerMS: tc.handler, HandlerRan: true}}
+			var recommendation panelRecommendation
+			addLatencyBreakdown(&recommendation, samples)
+			if !strings.Contains(recommendation.Review, tc.want) || !strings.Contains(recommendation.Evidence, "En la solicitud del p95") {
+				t.Fatalf("unexpected recommendation: %+v", recommendation)
+			}
+		})
 	}
 }

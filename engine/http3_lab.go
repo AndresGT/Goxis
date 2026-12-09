@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"time"
 
 	"github.com/AndresGT/Goxis/internal/quiclab"
@@ -17,7 +16,7 @@ import (
 
 const labServerControlID = 3
 
-// ServeHTTP3Lab serves a single experimental HTTP/3 session over a loopback
+// ServeHTTP3Lab serves experimental HTTP/3 sessions over a loopback
 // UDP socket. The caller owns the socket. Close shutdown to send GOAWAY and
 // drain admitted requests. The context and laboratory time limit bound the session.
 func (s *Server) ServeHTTP3Lab(ctx context.Context, socket *net.UDPConn, config *tls.Config, shutdown <-chan struct{}) error {
@@ -30,7 +29,12 @@ func (s *Server) ServeHTTP3Lab(ctx context.Context, socket *net.UDPConn, config 
 	defer registerEndpoint(ActiveEndpoint{Protocol: "HTTP/3", Transport: "UDP/QUIC propio", Address: socket.LocalAddr().String(), Laboratory: true})()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	h := quiclab.NewServerHandshake(config)
+	return quiclab.ServeUDPStreams(ctx, socket, config, shutdown, min(s.config.MaxConnections, 16), func(sessionCtx context.Context, h *quiclab.Handshake) quiclab.StreamExchange {
+		return s.labExchange(sessionCtx, h, shutdown)
+	}, func(err error) { s.report(ErrorEvent{Err: err}) })
+}
+
+func (s *Server) labExchange(ctx context.Context, h *quiclab.Handshake, shutdown <-chan struct{}) quiclab.StreamExchange {
 	control := labControl{output: labSettings(s.config.MaxHeaderBytes)}
 	limit := min(s.config.MaxConcurrentRequests, 16)
 	results := make(chan labRequestResult, limit)
@@ -73,7 +77,7 @@ func (s *Server) ServeHTTP3Lab(ctx context.Context, socket *net.UDPConn, config 
 		}
 		return replies, draining, nil
 	}
-	return quiclab.RunUDPStreams(ctx, socket, netip.AddrPort{}, h, quiclab.StreamExchange{
+	return quiclab.StreamExchange{
 		Produce:           map[uint64]func(int) ([]byte, bool, error){labServerControlID: control.produce},
 		ReadIncrementally: func(id uint64) bool { return id&2 != 0 },
 		Consume:           control.consume,
@@ -98,7 +102,7 @@ func (s *Server) ServeHTTP3Lab(ctx context.Context, socket *net.UDPConn, config 
 			go func() { results <- s.labRequest(ctx, remote, state, message) }()
 			return nil, nil
 		},
-	})
+	}
 }
 
 type labRequestResult struct {
@@ -117,7 +121,7 @@ func (s *Server) labRequest(ctx context.Context, remote string, state tls.Connec
 		return labRequestResult{message: quiclab.StreamMessage{ID: message.ID}, err: err, code: 0x10e}
 	}
 	output := &labH3Response{}
-	if code, err := s.respondH3(ctx, remote, state, req, output); err != nil {
+	if code, err := s.respondH3(ctx, remote, state, req, output, nil); err != nil {
 		return labRequestResult{message: quiclab.StreamMessage{ID: message.ID}, err: err, code: code}
 	}
 	return labRequestResult{message: quiclab.StreamMessage{ID: message.ID, Data: output.Bytes()}}

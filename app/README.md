@@ -128,7 +128,7 @@ return app.RunTLS(ctx, ":8443", &tls.Config{Certificates: []tls.Certificate{cert
 
 TCP ofrece HTTP/2 mediante ALPN con TLS 1.3 y admite HTTP/1.1. La opción
 `WithHTTP3Advertisement` hace que `RunTLS` arranque también HTTP/3 con
-`quic-go` y anuncie el puerto UDP público. En el ejemplo, TCP y UDP
+el transporte QUIC propio y anuncie el puerto UDP público. En el ejemplo, TCP y UDP
 usan el mismo número de puerto. El cliente decide cuándo intentar QUIC.
 
 Para gestionar listeners por separado, usa `NewNativeServer` con
@@ -197,7 +197,7 @@ texto admite nombres de roles y permisos. Las reglas se configuran al registrar
 las rutas. Los clientes SSE de un mismo panel comparten las muestras del runtime
 durante cinco segundos, sin un recolector en segundo plano.
 
-Las sugerencias son señales para investigar, no cambios automáticos: aparecen ante varios `5xx`, latencia p95 alta con muestra suficiente, proporción elevada de `4xx` o volumen sostenido por método. El texto propone qué revisar en lecturas (`GET`), escrituras (`POST`/`PUT`/`PATCH`) y borrados (`DELETE`), incluyendo `RateLimit`, `MaxConcurrent` y `QueueLimit` cuando hay volumen alto. Las cifras de método usan las muestras recientes que quepan en `MaxMetricSamples`; bajo tráfico extremo esa retención puede cubrir menos de cinco minutos.
+**Mejoras sugeridas** propone acciones por ruta según los 4xx, 5xx, volumen y latencia observados en los últimos cinco minutos. La sugerencia de latencia aparece a partir de cinco muestras y un p95 de al menos 1000 ms. Su desglose toma una sola solicitud, la que ocupa el rango p95 de latencia total. **Cola** mide la espera por un turno y **handler** mide la ejecución del handler registrado. **Resto** recoge el tiempo del despacho fuera de ambos tramos. Cuando cola y handler tienen tiempos similares, el panel propone acortar el handler para liberar antes el turno. Con tráfico alto, `MaxMetricSamples` puede acortar la ventana disponible. El p95 total incluye respuestas rechazadas. Para evaluar un cambio de concurrencia, compáralo con el p95 y la espera de las solicitudes admitidas, junto con la proporción de 503. El [demo de cola](../examples/appdemo/README.md#comparar-uno-y-dos-lugares-en-cola) muestra las tres medidas con carga idéntica.
 
 Las sugerencias evalúan cada ruta durante los últimos cinco minutos.
 Los avisos de 4xx y 5xx muestran los códigos más frecuentes de la ruta

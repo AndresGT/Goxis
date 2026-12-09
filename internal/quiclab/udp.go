@@ -21,12 +21,20 @@ var errCongested = errors.New("quiclab: congestion window exhausted")
 var errPaced = errors.New("quiclab: pacing wait")
 
 type udpHandshake struct {
+	authenticated                  bool
+	application                    applicationKeys
+	idle                           time.Duration
+	candidate                      pathCandidate
+	largestPathPacket              uint64
+	localCIDs                      []issuedCID
+	peerCIDs                       map[uint64]peerCID
+	peerSequence, retirePrior      uint64
 	handshakeDoneSent              bool
 	streams                        *streamSession
 	ecn                            bool
 	paceAt, persistentThrough      time.Time
 	pacingBlocked                  bool
-	socket                         *net.UDPConn
+	socket                         udpSessionSocket
 	peer                           netip.AddrPort
 	tls                            *Handshake
 	server                         bool
@@ -56,7 +64,12 @@ func (c *udpHandshake) start(ctx context.Context) ([]CryptoData, error) {
 	if c.server {
 		original = c.originalID
 	}
-	return c.tls.Start(ctx, transportParameters(c.localID, original))
+	params := transportParameters(c.localID, original)
+	if socket, ok := c.socket.(*labSessionSocket); ok && c.server && c.idle > 0 {
+		token := resetToken(&socket.registry.resetKey, c.localID)
+		params = append(append(params, 2, 16), token[:]...)
+	}
+	return c.tls.Start(ctx, params)
 }
 
 func loopback(addr netip.AddrPort) bool { return addr.IsValid() && addr.Addr().Unmap().IsLoopback() }
@@ -70,6 +83,20 @@ func RunUDPHandshake(ctx context.Context, socket *net.UDPConn, peer netip.AddrPo
 
 // RunUDPStreams performs the same lab handshake and then exchanges 1-RTT stream data.
 func RunUDPStreams(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Handshake, plan StreamExchange) error {
+	if err := validateExchange(plan); err != nil {
+		return err
+	}
+	return runUDP(ctx, socket, peer, h, newStreamSession(plan, !peer.IsValid()))
+}
+
+func newStreamSession(plan StreamExchange, server bool) *streamSession {
+	return &streamSession{plan: plan, server: server, dynamic: true, localCredit: connectionWindow,
+		localCounts: [2]uint64{streamCount, streamCount}, opened: make(map[uint64]bool), sent: make(map[uint64]bool),
+		incoming: make(map[uint64]*streamDirection), sendLimits: make(map[uint64]uint64), sendFinal: make(map[uint64]uint64),
+		resetSent: make(map[uint64]bool), retired: make(map[uint64]bool), outgoingDone: make(map[uint64]bool)}
+}
+
+func validateExchange(plan StreamExchange) error {
 	if plan.Expected < 0 || plan.Expected > 2*labStreamCount {
 		return errStreamState
 	}
@@ -78,11 +105,7 @@ func RunUDPStreams(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort
 			return errStreamState
 		}
 	}
-	session := &streamSession{plan: plan, server: !peer.IsValid(), dynamic: true, localCredit: connectionWindow,
-		localCounts: [2]uint64{streamCount, streamCount}, opened: make(map[uint64]bool), sent: make(map[uint64]bool),
-		incoming: make(map[uint64]*streamDirection), sendLimits: make(map[uint64]uint64), sendFinal: make(map[uint64]uint64),
-		resetSent: make(map[uint64]bool), retired: make(map[uint64]bool), outgoingDone: make(map[uint64]bool)}
-	return runUDP(ctx, socket, peer, h, session)
+	return nil
 }
 
 func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Handshake, streams *streamSession) (runErr error) {
@@ -93,11 +116,7 @@ func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Ha
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	if err := socket.SetDeadline(deadline); err != nil {
+	if err := socket.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return err
 	}
 	stopped := make(chan struct{})
@@ -108,10 +127,23 @@ func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Ha
 		}
 		_ = socket.SetDeadline(time.Time{})
 	}()
+	return runSession(ctx, udpHandshake{streams: streams, socket: socket, peer: peer, tls: h, server: !peer.IsValid(), localID: make([]byte, 8), ecn: enableECN(socket)}, true)
+}
+
+type udpSessionSocket interface {
+	SetReadDeadline(time.Time) error
+	ReadMsgUDPAddrPort([]byte, []byte) (int, int, int, netip.AddrPort, error)
+	WriteMsgUDPAddrPort([]byte, []byte, netip.AddrPort) (int, int, error)
+}
+
+func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr error) {
+	socket, peer, h, streams := c.socket, c.peer, c.tls, c.streams
 	defer h.Close()
-	c := udpHandshake{streams: streams, socket: socket, peer: peer, tls: h, server: !peer.IsValid(), localID: make([]byte, 8)}
+	deadline := time.Now().Add(5 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	h.peer = peer
-	c.ecn = enableECN(socket)
 	updateMetrics(func(m *Metrics) { m.Active++ })
 	defer func() {
 		updateMetrics(func(m *Metrics) {
@@ -126,8 +158,15 @@ func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Ha
 			m.RTTMS = float64(c.rtt.smoothed) / float64(time.Millisecond)
 		})
 	}()
-	if _, err := rand.Read(c.localID); err != nil {
-		return err
+	if randomID {
+		if _, err := rand.Read(c.localID); err != nil {
+			return err
+		}
+	}
+	if c.server && peer.IsValid() {
+		if _, err := c.start(ctx); err != nil {
+			return err
+		}
 	}
 	if !c.server {
 		c.originalID = make([]byte, 8)
@@ -151,18 +190,30 @@ func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Ha
 			return err
 		}
 		now := time.Now()
+		c.application.expire(now)
 		if streams != nil && streams.started && streams.pollsApplication() && !nextAppPoll.After(now) {
+			if streams.plan.live != nil {
+				streams.plan.live.setBackpressure(len(c.recovery[2].pending) >= 24)
+			}
 			frames, err := streams.pollApplication()
 			if err != nil {
 				return err
 			}
 			c.queueStreamFrames(frames)
+			c.retireAcknowledgedStreams()
 			if err = c.recover(now); err != nil {
 				return err
 			}
 			nextAppPoll = now.Add(time.Millisecond)
 		}
-		if h.Done && c.parametersValidated && len(c.recovery[1].pending) == 0 && (streams == nil || streams.started && (streams.plan.Poll == nil || streams.applicationDone) && streams.delivered >= streams.plan.Expected && streams.writesDrained() && len(c.recovery[2].pending) == 0) {
+		if c.idle > 0 && streams.started {
+			if code, reason, closing := streams.plan.live.closeRequest(); closing {
+				frame := intsFrame(0x1d, code, uint64(len(reason)))
+				streams.plan.live.cancel()
+				return c.finishClosing(ctx, append(frame, reason...))
+			}
+		}
+		if c.idle == 0 && h.Done && c.parametersValidated && len(c.recovery[1].pending) == 0 && (streams == nil || streams.started && (streams.plan.Poll == nil || streams.applicationDone) && streams.delivered >= streams.plan.Expected && streams.writesDrained() && len(c.recovery[2].pending) == 0) {
 			if c.server && !c.validated {
 				return errPacket
 			}
@@ -220,7 +271,7 @@ func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Ha
 			}
 			return err
 		}
-		if !loopback(from) || c.peer.IsValid() && from != c.peer {
+		if c.idle == 0 && !loopback(from) {
 			continue
 		}
 		if !c.peer.IsValid() {
@@ -243,6 +294,14 @@ func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Ha
 				return err
 			}
 		}
+		if from != c.peer {
+			if _, ok := c.socket.(*labSessionSocket); ok && c.validated && h.Done {
+				if err := c.validatePath(buf[:n], from, time.Now()); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if streams != nil && !lingerUntil.IsZero() && streams.pollsApplication() {
 			lingerUntil = time.Now().Add(500 * time.Millisecond)
 		}
@@ -250,11 +309,27 @@ func runUDP(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, h *Ha
 		for i := range c.recovery {
 			c.recovery[i].blocked = false
 		}
+		previous := c.expected
+		c.authenticated = false
 		if err = c.receive(buf[:n], readECN(oob[:oobN])); err != nil {
+			var peerClose *peerCloseError
+			if c.idle > 0 && errors.As(err, &peerClose) {
+				streams.plan.live.cancel()
+				_ = c.finishClosing(ctx, nil)
+				return err
+			}
 			if errors.Is(err, errPeerClosed) && streams != nil && streams.started && streams.applicationDone {
 				return nil
 			}
 			return err
+		}
+		if c.idle > 0 && streams.started && !c.authenticated && c.matchesReset(buf[:n]) {
+			streams.plan.live.cancel()
+			_ = c.finishClosing(ctx, nil)
+			return errStatelessReset
+		}
+		if c.idle > 0 && streams.started && c.expected != previous {
+			deadline = time.Now().Add(c.idle)
 		}
 		if err = c.recover(time.Now()); err != nil {
 			return err
@@ -274,7 +349,7 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 		if initial && c.server && (!minInitial || len(packet.Token) != 0) {
 			continue
 		}
-		if !bytes.Equal(packet.DCID, c.localID) && !(initial && c.server && bytes.Equal(packet.DCID, c.originalID)) {
+		if !c.acceptsCID(packet.DCID, initial, packet.Long) {
 			continue
 		}
 		slot, level, keys := 0, tls.QUICEncryptionLevelInitial, c.initialRead
@@ -291,28 +366,48 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 		if keys == nil {
 			continue
 		}
-		_, pn, payload, err := keys.Open(packet.Wire, packet.PNOffset, c.expected[slot])
+		var pn uint64
+		var payload []byte
+		if slot == 2 && c.application.read != nil {
+			phase := c.application.readPhase
+			pn, payload, err = c.application.open(packet.Wire, packet.PNOffset, c.expected[2], c.sendPN[2], time.Now(), 3*c.rtt.pto(0), true)
+			if err == nil && phase != c.application.readPhase {
+				updateMetrics(func(m *Metrics) { m.KeyUpdates++ })
+			}
+		} else {
+			_, pn, payload, err = keys.Open(packet.Wire, packet.PNOffset, c.expected[slot])
+		}
 		if err != nil {
+			if errors.Is(err, errKeyLimit) {
+				return err
+			}
 			continue
 		}
+		c.authenticated = true
 		if !c.server && initial && c.expected[0] == 0 {
 			c.remoteID = bytes.Clone(packet.SCID)
 		}
 		if packet.Long && !bytes.Equal(packet.SCID, c.remoteID) {
 			continue
 		}
+		if pn >= c.packetLimit() {
+			return errPacket
+		}
+		if c.idle > 0 && pn+packetHistory < c.expected[slot] {
+			continue
+		}
 		c.expected[slot] = max(c.expected[slot], pn+1)
+		if slot == 2 {
+			c.largestPathPacket = max(c.largestPathPacket, pn)
+		}
 		if !initial {
 			c.validated = true
 		}
-		if pn >= maxLabPackets {
-			return errPacket
-		}
 		r := &c.recovery[slot]
-		if r.seen == nil {
-			r.seen = make(map[uint64]bool)
+		if c.idle > 0 && r.seenRing == nil {
+			r.seenRing = make([]receivedPacket, packetHistory)
 		}
-		elicits, duplicate := r.seen[pn]
+		elicits, duplicate := r.seenPacket(pn)
 		if !duplicate {
 			r.marks.received(mark)
 		}
@@ -343,27 +438,45 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 					c.ptoCount = 0
 				}
 				if slot == 2 {
+					if c.application.write != nil && c.application.readPhase == c.application.writePhase && pn >= c.application.firstRead {
+						c.application.acknowledge(ranges[0].last, now, 3*c.rtt.pto(0))
+					}
 					c.retireAcknowledgedStreams()
 				}
 				payload = rest
 				continue
 			}
+			if kind == 0x1c || kind == 0x1d && slot == 2 {
+				return c.peerClose(reader, kind)
+			}
 			if slot == 2 {
-				if kind == 0x18 {
-					sequence, e := quicvarint.Read(reader)
-					prior, v := quicvarint.Read(reader)
-					size, w := reader.ReadByte()
-					if e != nil || v != nil || w != nil || prior != 0 || prior > sequence || size == 0 || size > 20 || reader.Len() < int(size)+16 {
+				if kind == pathChallenge || kind == pathResponse {
+					var token [8]byte
+					if _, err := io.ReadFull(reader, token[:]); err != nil {
 						return errPacket
 					}
-					// The loopback path keeps using the initial peer CID.
-					_, _ = reader.Seek(int64(size)+16, io.SeekCurrent)
+					if kind == pathChallenge {
+						if err := c.sendPathProbe(c.peer, pathResponse, token, 1200); err != nil {
+							return err
+						}
+					}
 					payload = payload[len(payload)-reader.Len():]
 					elicits = true
 					continue
 				}
-				if kind == 0x1c || kind == 0x1d {
-					return c.peerClose(reader, kind)
+				if kind == newConnectionID || kind == retireConnectionID {
+					var err error
+					if kind == newConnectionID {
+						err = c.receiveCID(reader)
+					} else {
+						err = c.retireCID(reader, packet.DCID)
+					}
+					if err != nil {
+						return err
+					}
+					payload = payload[len(payload)-reader.Len():]
+					elicits = true
+					continue
 				}
 				var frames [][]byte
 				var err error
@@ -413,7 +526,7 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 			}
 			c.parametersValidated = true
 		}
-		r.seen[pn] = elicits
+		r.recordPacket(pn, elicits)
 		if elicits {
 			if _, _, err := c.sendPacket(slot, singleACK(pn, r.marks), false, false); err != nil && err != errAmplification {
 				return err
@@ -428,11 +541,23 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 				return err
 			}
 			c.streams.started = true
+			c.localCIDs = []issuedCID{{id: c.localID}}
+			if _, ok := c.socket.(*labSessionSocket); ok {
+				if err := c.issueCID(); err != nil {
+					return err
+				}
+			}
 			if c.server && !c.handshakeDoneSent {
 				c.queueStreamFrames([][]byte{{0x1e}})
 				c.handshakeDoneSent = true
 			}
 			c.queueStreamFrames(frames)
+			if live := c.streams.plan.live; live != nil {
+				if err := c.application.init(c.tls.ReadKeys[tls.QUICEncryptionLevelApplication], c.tls.WriteKeys[tls.QUICEncryptionLevelApplication]); err != nil {
+					return err
+				}
+				live.ready(c.peer, c.tls.TLSState())
+			}
 		}
 		if err := c.send(out); err != nil {
 			return err
@@ -524,6 +649,13 @@ func (c *udpHandshake) send(out []CryptoData) error {
 	return c.recover(time.Now())
 }
 
+func (c *udpHandshake) packetLimit() uint64 {
+	if c.idle > 0 {
+		return MaxPacketNumber + 1
+	}
+	return maxLabPackets
+}
+
 func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool) (uint64, int, error) {
 	kind, keys := uint8(0), c.initialWrite
 	if slot == 1 {
@@ -533,7 +665,7 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 		keys = c.tls.WriteKeys[tls.QUICEncryptionLevelApplication]
 	}
 	pn := c.sendPN[slot]
-	if keys == nil || pn >= maxLabPackets {
+	if keys == nil || pn >= c.packetLimit() || slot != 2 && pn >= maxLivePackets {
 		return 0, 0, errPacket
 	}
 	if slot == 0 && (!c.server || eliciting) {
@@ -542,7 +674,20 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 	var packet []byte
 	var err error
 	if slot == 2 {
-		header := append([]byte{0x43}, c.remoteID...)
+		destination := c.remoteID
+		if c.peerSequence != 0 {
+			destination = c.peerCIDs[c.peerSequence].id
+		}
+		first := byte(0x43)
+		if c.application.write != nil {
+			var phase byte
+			keys, phase, err = c.application.sending(pn, time.Now())
+			if err != nil {
+				return 0, 0, err
+			}
+			first |= phase
+		}
+		header := append([]byte{first}, destination...)
 		header = append(header, 0, 0, 0, 0)
 		packet, err = keys.Seal(header, frame, pn)
 	} else {
@@ -579,6 +724,13 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 
 var errPeerClosed = errors.New("quiclab: peer closed the connection")
 
+type peerCloseError struct{ code uint64 }
+
+func (e *peerCloseError) Error() string {
+	return fmt.Sprintf("quiclab: peer closed with code %#x", e.code)
+}
+func (e *peerCloseError) Unwrap() error { return errPeerClosed }
+
 func (c *udpHandshake) peerClose(r *bytes.Reader, kind uint64) error {
 	code, err := quicvarint.Read(r)
 	if err != nil {
@@ -593,8 +745,5 @@ func (c *udpHandshake) peerClose(r *bytes.Reader, kind uint64) error {
 	if err != nil || size > uint64(r.Len()) {
 		return errPacket
 	}
-	if code == 0 || kind == 0x1d && code == 0x100 {
-		return errPeerClosed
-	}
-	return fmt.Errorf("quiclab: peer closed with code %#x", code)
+	return &peerCloseError{code}
 }

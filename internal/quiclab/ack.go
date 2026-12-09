@@ -13,6 +13,9 @@ const (
 	clockGranularity   = time.Millisecond
 	labPacketThreshold = 3
 	maxLabPackets      = 2048
+	packetHistory      = 4096
+	// Conservative confidentiality limit for the supported AEADs without key updates.
+	maxLivePackets = 1 << 23
 )
 
 type ackRange struct{ first, last uint64 }
@@ -145,6 +148,8 @@ type packetRecovery struct {
 	sent                    map[uint64]sentCryptoPacket
 	pending                 []*cryptoFlight
 	seen                    map[uint64]bool
+	seenRing                []receivedPacket
+	lastPrune               uint64
 	largestAck              uint64
 	lastSent                time.Time
 	blocked                 bool
@@ -154,34 +159,93 @@ type packetRecovery struct {
 	ecnACKPN                uint64
 }
 
+type receivedPacket struct {
+	number  uint64 // Packet number plus one, leaving zero for an empty slot.
+	elicits bool
+}
+
+func (r *packetRecovery) seenPacket(pn uint64) (elicits, duplicate bool) {
+	if r.seenRing != nil {
+		entry := r.seenRing[pn%packetHistory]
+		duplicate := entry.number == pn+1
+		return duplicate && entry.elicits, duplicate
+	}
+	elicits, duplicate = r.seen[pn]
+	return
+}
+
+func (r *packetRecovery) recordPacket(pn uint64, elicits bool) {
+	if r.seenRing != nil {
+		r.seenRing[pn%packetHistory] = receivedPacket{pn + 1, elicits}
+		return
+	}
+	if r.seen == nil {
+		r.seen = make(map[uint64]bool)
+	}
+	r.seen[pn] = elicits
+}
+
+func (r *packetRecovery) pruneSent(next uint64) {
+	if next <= packetHistory || next-r.lastPrune < 256 {
+		return
+	}
+	r.lastPrune = next
+	for pn, packet := range r.sent {
+		if pn < next-packetHistory && (packet.acked || packet.lost) {
+			delete(r.sent, pn)
+		}
+	}
+}
+
 func (r *packetRecovery) acknowledge(ranges []ackRange, now time.Time, estimate *rttEstimate, cc *congestion) bool {
 	largest := ranges[0].last
 	r.largestAck = max(r.largestAck, largest)
 	newlyAcked := false
-	for _, span := range ranges {
-		for pn := span.first; pn <= span.last; pn++ {
-			packet, ok := r.sent[pn]
-			if !ok || packet.acked {
-				continue
-			}
-			packet.acked = true
-			r.sent[pn] = packet
-			newlyAcked = true
-			if !packet.lost && packet.size > 0 {
-				cc.acknowledged(packet.size, packet.at)
-			}
-			if pn == largest && !packet.lost {
-				if estimate.firstSample.IsZero() {
-					estimate.firstSample = now
-				}
-				estimate.observe(now.Sub(packet.at))
-			}
-			packet.flight.acked = true
-			packet.flight.frame = nil
+	for _, pn := range r.trackedACKs(ranges) {
+		packet := r.sent[pn]
+		packet.acked = true
+		r.sent[pn] = packet
+		newlyAcked = true
+		if !packet.lost && packet.size > 0 {
+			cc.acknowledged(packet.size, packet.at)
 		}
+		if pn == largest && !packet.lost {
+			if estimate.firstSample.IsZero() {
+				estimate.firstSample = now
+			}
+			estimate.observe(now.Sub(packet.at))
+		}
+		packet.flight.acked = true
+		packet.flight.frame = nil
 	}
 	r.pending = compactFlights(r.pending)
 	return newlyAcked
+}
+
+// trackedACKs bounds the work for wide ACK ranges by the retained packet
+// history, while keeping single-packet ACKs on the direct lookup path.
+func (r *packetRecovery) trackedACKs(ranges []ackRange) []uint64 {
+	var acknowledged []uint64
+	for _, span := range ranges {
+		if span.last-span.first < uint64(len(r.sent)) {
+			for pn := span.first; pn <= span.last; pn++ {
+				if packet, ok := r.sent[pn]; ok && !packet.acked {
+					acknowledged = append(acknowledged, pn)
+				}
+			}
+			continue
+		}
+		start := len(acknowledged)
+		for pn, packet := range r.sent {
+			if pn >= span.first && pn <= span.last && !packet.acked {
+				acknowledged = append(acknowledged, pn)
+			}
+		}
+		sort.Slice(acknowledged[start:], func(i, j int) bool {
+			return acknowledged[start+i] < acknowledged[start+j]
+		})
+	}
+	return acknowledged
 }
 
 func compactFlights(pending []*cryptoFlight) []*cryptoFlight {
@@ -278,6 +342,9 @@ func (c *udpHandshake) recover(now time.Time) error {
 			if r.sent == nil {
 				r.sent = make(map[uint64]sentCryptoPacket)
 			}
+			if c.idle > 0 {
+				r.pruneSent(pn)
+			}
 			r.sent[pn] = sentCryptoPacket{flight: flight, at: now, size: size, marked: c.ecn}
 			c.congestion.sent(size)
 			if c.ecn {
@@ -357,14 +424,12 @@ func (c *udpHandshake) processECN(r *packetRecovery, ranges []ackRange, counts e
 		return
 	}
 	var latest time.Time
-	for _, span := range ranges {
-		for pn := span.first; pn <= span.last; pn++ {
-			p, ok := r.sent[pn]
-			if ok && p.marked && !p.acked {
-				r.markedAcked++
-				if p.at.After(latest) {
-					latest = p.at
-				}
+	for _, pn := range r.trackedACKs(ranges) {
+		packet := r.sent[pn]
+		if packet.marked {
+			r.markedAcked++
+			if packet.at.After(latest) {
+				latest = packet.at
 			}
 		}
 	}

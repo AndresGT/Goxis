@@ -22,7 +22,7 @@
 ## Requisitos e instalación
 
 - Go `1.27.1` o compatible con la directiva `go` del módulo.
-- El motor y el despacho HTTP son nativos. Las dependencias de transporte y compresión incluyen `quic-go` para QUIC, QPACK para HTTP/3 y HPACK para HTTP/2. Consulta el [inventario del módulo](go.mod).
+- El motor y el despacho HTTP son nativos. El transporte QUIC es propio. La compresión usa QPACK estático propio para HTTP/3 y HPACK para HTTP/2. Consulta el [inventario del módulo](go.mod).
 
 Añade el módulo al proyecto:
 
@@ -132,7 +132,7 @@ Goxis implementa su formato de token con primitivas criptográficas estándar; n
 | --- | --- |
 | `app.Run(":8080")` | HTTP/1.1 sobre TCP sin TLS |
 | `app.RunTLS(ctx, ":8443", tlsConfig)` | HTTP/2 mediante ALPN con TLS 1.3 y HTTP/1.1 como alternativa |
-| `app.RunTLS` con `goxis.WithHTTP3Advertisement(8443)` | Los protocolos anteriores, más HTTP/3 sobre UDP con `quic-go` y anuncio `Alt-Svc` |
+| `app.RunTLS` con `goxis.WithHTTP3Advertisement(8443)` | Los protocolos anteriores, más HTTP/3 sobre UDP con QUIC propio y anuncio `Alt-Svc` |
 | `ServeHTTP2Lab` y `ServeHTTP3Lab` | Perfiles de laboratorio en loopback. El segundo usa QUIC propio. |
 
 Con `RunTLS`, curl y Zen completaron la secuencia HTTP/2 → HTTP/3 →
@@ -147,7 +147,7 @@ El panel opcional se sirve desde el mismo listener, por defecto en `/_goxis/admi
 
 Configúralo con `goxis.WithAdminPanel(...)`, un hash de contraseña y un `TokenManager` con secreto persistente. En HTTPS directo, Goxis marca la cookie `Secure`; detrás de un proxy que termina TLS, establece `SecureCookie: true`. Las métricas y el historial de solicitudes son muestras en memoria; los logs pueden persistir en archivo. El almacenamiento de colas y rate limits también es por proceso.
 
-`examples/appdemo` usa `admin/admin` solo para desarrollo local. No reutilices esas credenciales ni sus secretos de ejemplo. Consulta [app/README.md](app/README.md#panel-local-de-administración) y [examples/appdemo/README.md](examples/appdemo/README.md).
+`examples/appdemo` usa `admin/admin` solo para desarrollo local. No reutilices esas credenciales ni sus secretos de ejemplo. Consulta [app/README.md](app/README.md#panel-local-de-administración) y [examples/appdemo/README.md](examples/appdemo/README.md). El demo incluye una [comparación de latencia y rechazos al cambiar la concurrencia](examples/appdemo/README.md#comparar-uno-y-dos-lugares-en-cola).
 
 ## Estructura y ejemplos
 

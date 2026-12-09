@@ -155,6 +155,7 @@ func (app *App) Group(prefix string, options ...GroupOption) *Group {
 // Dispatch runs the application pipeline on a native request.
 func (app *App) Dispatch(writer ResponseWriter, request *engine.Request) error {
 	started := time.Now()
+	var timing routeTiming
 	app.mu.RLock()
 	metrics, admin := app.metrics, app.adminPanel
 	middleware := append([]Middleware(nil), app.httpMiddleware...)
@@ -173,6 +174,9 @@ func (app *App) Dispatch(writer ResponseWriter, request *engine.Request) error {
 			elapsed := time.Since(started)
 			if metrics != nil {
 				detail := app.requestRecord(request, status, elapsed)
+				detail.QueueMS = durationMS(timing.queue)
+				detail.HandlerMS = durationMS(timing.handler)
+				detail.HandlerRan = timing.handlerRan
 				metrics.finish(detail)
 				if admin != nil {
 					admin.publish("request", detail)
@@ -197,7 +201,7 @@ func (app *App) Dispatch(writer ResponseWriter, request *engine.Request) error {
 			admin.serve(ctx.Writer, ctx.Request)
 
 		} else {
-			app.serveRoutes(ctx.Writer, ctx.Request)
+			app.serveRoutes(ctx.Writer, ctx.Request, &timing)
 		}
 		return nil
 	})
@@ -207,7 +211,12 @@ func (app *App) Dispatch(writer ResponseWriter, request *engine.Request) error {
 	return handler(newContext(writer, request, nil))
 }
 
-func (app *App) serveRoutes(writer ResponseWriter, request *engine.Request) {
+type routeTiming struct {
+	queue, handler time.Duration
+	handlerRan     bool
+}
+
+func (app *App) serveRoutes(writer ResponseWriter, request *engine.Request, timing *routeTiming) {
 	path := cleanPath(request.URL.Path)
 	app.mu.RLock()
 	entry, params, pathFound := app.findRoute(path, request.Method)
@@ -240,7 +249,12 @@ func (app *App) serveRoutes(writer ResponseWriter, request *engine.Request) {
 			authenticationErr = nil
 		}
 	}
-	handler := entry.handler
+	handler := Handler(func(ctx *Context) error {
+		start := time.Now()
+		timing.handlerRan = true
+		defer func() { timing.handler += time.Since(start) }()
+		return entry.handler(ctx)
+	})
 	if entry.queue != nil {
 		next := handler
 		handler = func(ctx *Context) error {
@@ -249,7 +263,8 @@ func (app *App) serveRoutes(writer ResponseWriter, request *engine.Request) {
 					admin.publishQueueRoute(entry)
 				}
 			}
-			release, admission := entry.queue.acquire(ctx.Request.Context(), notifyQueue)
+			release, admission, wait := entry.queue.acquire(ctx.Request.Context(), notifyQueue)
+			timing.queue += wait
 			if admission != queueAdmitted {
 				reason := "queue_full"
 				if admission == queueCanceled {

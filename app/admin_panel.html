@@ -63,7 +63,7 @@ main{width:100%;max-width:1780px;margin:0 auto;padding:32px clamp(22px,3vw,48px)
 <article class="metric-card" style="--glow:#f6c76b"><div class="metric-label">Latencia p95 <span>◌</span></div><div class="metric-value"><span id="p95">—</span><small style="font-size:12px;color:var(--muted)"> ms</small></div><div class="metric-foot">95% responde en este tiempo</div></article>
 </div><div class="grid2"><article class="panel"><div class="panel-head"><h2>Tráfico reciente</h2><span class="hint">solicitudes por minuto · últimos 12 min</span></div><div class="chart" id="timeline"></div></article><article class="panel"><div class="panel-head"><h2>Respuestas HTTP</h2><span class="hint">acumulado</span></div><div class="status-wrap" id="statuses"></div></article></div>
 <div class="grid2"><article class="panel"><div class="panel-head"><h2>Rutas con más tráfico</h2><span class="hint">último minuto</span></div><div class="route-list" id="top-routes"></div></article><article class="panel"><div class="panel-head"><h2>Instancia</h2><span class="hint">proceso actual</span></div><div class="status-wrap"><div class="status-line"><span>UPTIME</span><div class="track"><div class="fill" style="width:100%;background:var(--blue)"></div></div><span class="status-count" id="uptime">—</span></div><div class="status-line"><span>2XX</span><div class="track"><div id="health-2xx" class="fill" style="background:var(--green)"></div></div><span class="status-count" id="health-label">—</span></div><p class="hint" style="margin-top:18px">Las métricas usan una ventana acotada en memoria. El panel no contabiliza sus propias consultas.</p></div></article></div>
-<article class="panel" style="margin-bottom:15px"><div class="panel-head"><h2>Sugerencias para revisar</h2><span class="hint">heurísticas · últimos 5 min · no aplica cambios</span></div><div class="rec-list" id="recommendations"></div><p class="recommendation-note">Las sugerencias señalan patrones observados; confirma cada caso en tus logs, trazas y configuración antes de cambiar límites.</p></article>
+<article class="panel" style="margin-bottom:15px"><div class="panel-head"><h2>Mejoras sugeridas</h2><span class="hint">Últimos 5 min</span></div><div class="rec-list" id="recommendations"></div></article>
 
 
 <article class="panel"><div class="panel-head"><h2>Resumen por método</h2><span class="hint">ventana reciente de 5 min</span></div><div class="method-summary" id="method-summary"></div></article></section>
@@ -128,21 +128,21 @@ function renderMetrics(){if(!metrics)return;document.getElementById('total').tex
 const timeline=metrics.timeline||[],max=Math.max(1,...timeline.map(x=>x.count));document.getElementById('timeline').innerHTML=timeline.map(b=>'<div class="bar-slot"><span class="bar-number">'+(b.count||'')+'</span><div class="bar-track"><div class="bar-fill" style="height:'+Math.max(2,(b.count/max)*100)+'%" title="'+fmt(b.count)+' solicitudes"></div></div><span class="bar-label">'+esc(b.label)+'</span></div>').join('');
 const classes=[['2xx','2XX','var(--green)'],['3xx','3XX','var(--blue)'],['4xx','4XX','var(--yellow)'],['5xx','5XX','var(--red)'],['other','OTRO','var(--purple)']],counts=metrics.status_counts||{},sum=Object.values(counts).reduce((a,b)=>a+b,0);document.getElementById('statuses').innerHTML=classes.map(([key,label,color])=>{const n=counts[key]||0,pct=sum?Math.round(n/sum*100):0;return '<div class="status-line"><span>'+label+'</span><div class="track"><div class="fill" style="width:'+pct+'%;background:'+color+'"></div></div><span class="status-count">'+fmt(n)+'</span></div>'}).join('');const ok=counts['2xx']||0;document.getElementById('health-2xx').style.width=(sum?ok/sum*100:0)+'%';document.getElementById('health-label').textContent=(sum?Math.round(ok/sum*100):0)+'%';const top=metrics.top_routes||[];document.getElementById('top-routes').innerHTML=top.length?top.map((r,i)=>'<div class="route-row"><span class="rank">0'+(i+1)+'</span><div class="route-info"><div class="route-name">'+esc(r.route)+'</div><div class="route-sub">solicitudes en el último minuto</div></div><span class="route-count">'+fmt(r.count)+'</span></div>').join(''):'<div class="empty">Todavía no hay actividad.</div>'}
 const codeGuidance={
-  400:['Solicitud inválida','Reproduce la solicitud con el mismo método y Content-Type. Revisa JSON, parámetros y campos obligatorios.'],
-  401:['Autenticación requerida','Comprueba que el cliente envíe Authorization, que el token esté vigente y que se esté usando el emisor esperado.'],
-  403:['Acceso denegado','Compara los roles y permisos efectivos de la ruta con los del usuario autenticado.'],
-  404:['Recurso no encontrado','Compara el método y URL con el registro de rutas. Si la ruta existe, revisa si el recurso solicitado existe.'],
-  405:['Método no permitido','Revisa el método que envía el cliente y la cabecera Allow de la respuesta.'],
-  408:['Tiempo de solicitud agotado','Revisa si el cliente terminó el envío y contrasta los tiempos de lectura con el tamaño del cuerpo.'],
-  409:['Conflicto','Comprueba el estado del recurso, las escrituras concurrentes y las claves de idempotencia.'],
-  413:['Cuerpo demasiado grande','Compara el tamaño enviado con los límites del motor y del proxy, si existe.'],
-  415:['Tipo de contenido no admitido','Verifica Content-Type y el formato real del cuerpo.'],
-  422:['Datos no válidos','Identifica qué regla de validación de negocio rechazó el cuerpo o los parámetros.'],
-  429:['Límite de solicitudes','Comprueba Retry-After, el rate limit de la ruta y si el cliente reintenta en ráfagas.'],
-  500:['Error interno','Busca el Request ID en los logs. Revisa el error del handler, sus dependencias y posibles pánicos.'],
-  502:['Respuesta inválida de un servicio','Revisa los errores de conexión o protocolo con el servicio que atiende la solicitud.'],
-  503:['Servicio no disponible','Comprueba la cola, los rechazos por capacidad y la disponibilidad de las dependencias.'],
-  504:['Tiempo de respuesta agotado','Compara la latencia del handler y sus dependencias con los timeouts configurados.']
+  400:['Solicitud inválida','Corrige el JSON y envía los campos obligatorios con el Content-Type que admite la ruta.'],
+  401:['Autenticación requerida','Envía un token vigente del emisor configurado en Authorization.'],
+  403:['Acceso denegado','Usa una cuenta con los roles y permisos requeridos por esta ruta.'],
+  404:['Recurso no encontrado','Usa la URL registrada y envía un identificador de recurso existente.'],
+  405:['Método no permitido','Cambia el método del cliente a uno de los que indica la cabecera Allow.'],
+  408:['Tiempo de solicitud agotado','Reduce el cuerpo enviado o divídelo en partes si el envío supera el plazo de lectura.'],
+  409:['Conflicto','Recarga el estado del recurso antes de reintentar la escritura. Usa una clave de idempotencia si la ruta la admite.'],
+  413:['Cuerpo demasiado grande','Reduce el cuerpo o divídelo en cargas que respeten el límite de la ruta.'],
+  415:['Tipo de contenido no admitido','Envía el formato admitido y declara su Content-Type correspondiente.'],
+  422:['Datos no válidos','Corrige el campo señalado por la respuesta de validación antes de reenviar.'],
+  429:['Límite de solicitudes','Respeta Retry-After y espacia los reintentos con espera exponencial y variación aleatoria.'],
+  500:['Error interno','Usa el ID de solicitud para localizar la excepción y corrige la causa más frecuente primero.'],
+  502:['Respuesta inválida de un servicio','Devuelve una respuesta de error controlada cuando falle la conexión con el servicio remoto.'],
+  503:['Servicio no disponible','Si la cola está llena, reduce la concurrencia del cliente y escalona los reintentos.'],
+  504:['Tiempo de respuesta agotado','Acota el tiempo de las llamadas externas al presupuesto de la ruta y mueve el trabajo no esencial a segundo plano.']
 };
 let historyLimit=5000;
 function historyRows(minutes){
@@ -160,11 +160,11 @@ function reviewCodes(route,family){
     item.total++;
   }
   return [...counts].sort((a,b)=>b[1].total-a[1].total||a[0]-b[0]).slice(0,4).map(([code,item])=>{
-    const advice=codeGuidance[code]?.[1]||'Revisa la respuesta en el cliente y busca el Request ID en los logs para identificar el origen.';
+    const advice=codeGuidance[code]?.[1]||'Usa el ID de solicitud para localizar el fallo y corregir la causa antes de reintentar.';
     return '<div class="code-check"><b>'+esc(code)+' '+esc(statusLabel(code))+'</b> · '+fmt(item.total)+' de '+fmt(rows.length)+' en la muestra<p>'+esc(advice)+'</p>'+(item.requestID?'<button type="button" class="ghost" data-log-request="'+esc(item.requestID)+'">Ver ejemplo en logs</button>':'')+'</div>';
   }).join('');
 }
-function renderMethodInsights(){const recommendations=metrics?.recommendations||[],methods=metrics?.methods||[];document.getElementById('recommendations').innerHTML=recommendations.length?recommendations.map(r=>'<div class="rec"><span class="priority '+esc(r.priority)+'">'+esc(r.priority)+'</span><span class="method-tag">'+esc(r.method)+'</span><div><div class="rec-title">'+esc(r.title)+'</div><code>'+esc(r.route)+'</code><div class="rec-evidence">'+esc(r.evidence)+'</div></div><div class="rec-review"><b>Revisar:</b> '+esc(r.review)+(r.title.includes('4xx')?reviewCodes(r.route,4):r.title.includes('5xx')?reviewCodes(r.route,5):'')+'</div></div>').join(''):'<div class="empty">Sin señales destacables en la ventana reciente.</div>';document.getElementById('method-summary').innerHTML=methods.length?methods.map(m=>'<div class="method-card"><b>'+esc(m.method)+'</b><strong>'+fmt(m.requests)+' solicitudes</strong><small>4xx '+fmt(m.client_errors)+' · 5xx '+fmt(m.server_errors)+'<br>p95 '+Number(m.p95_latency_ms||0).toFixed(1)+' ms</small></div>').join(''):'<div class="empty">Aún no hay suficientes solicitudes.</div>'}
+function renderMethodInsights(){const recommendations=metrics?.recommendations||[],methods=metrics?.methods||[];document.getElementById('recommendations').innerHTML=recommendations.length?recommendations.map(r=>'<div class="rec"><span class="priority '+esc(r.priority)+'">'+esc(r.priority)+'</span><span class="method-tag">'+esc(r.method)+'</span><div><div class="rec-title">'+esc(r.title)+'</div><code>'+esc(r.route)+'</code><div class="rec-evidence">'+esc(r.evidence)+'</div></div><div class="rec-review"><b>Acción sugerida</b> · '+esc(r.review)+(r.title.includes('4xx')?reviewCodes(r.route,4):r.title.includes('5xx')?reviewCodes(r.route,5):'')+'</div></div>').join(''):'<div class="empty">Sin señales destacables en la ventana reciente.</div>';document.getElementById('method-summary').innerHTML=methods.length?methods.map(m=>'<div class="method-card"><b>'+esc(m.method)+'</b><strong>'+fmt(m.requests)+' solicitudes</strong><small>4xx '+fmt(m.client_errors)+' · 5xx '+fmt(m.server_errors)+'<br>p95 '+Number(m.p95_latency_ms||0).toFixed(1)+' ms</small></div>').join(''):'<div class="empty">Aún no hay suficientes solicitudes.</div>'}
 function routeKey(route){return route.method+' '+route.path}
 function policyTags(values,label){if(!values?.length)return '';return '<div class="route-policy"><span>'+label+'</span>'+values.map(value=>'<code>'+esc(value)+'</code>').join('')+'</div>'}
 function routeRoles(route){return policyTags(route.roles,'Todos')+policyTags(route.any_roles,'Al menos uno')||'—'}

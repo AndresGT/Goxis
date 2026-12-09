@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AndresGT/Goxis/internal/qpack"
 	"github.com/AndresGT/Goxis/internal/quicvarint"
-	"github.com/quic-go/qpack"
 )
 
 // ServeHTTP3 serves native HTTP/3 on a UDP socket. Cancel ctx to send GOAWAY
@@ -45,7 +45,7 @@ func (s *Server) ServeHTTP3(ctx context.Context, socket net.PacketConn, config *
 			return selected, nil
 		}
 	}
-	listener, closeTransport, err := listenQUICGo(socket, tlsConfig, s.config)
+	listener, closeTransport, err := listenNativeQUIC(socket, tlsConfig, s.config)
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,10 @@ func (s *Server) serveH3Conn(ctx context.Context, conn h3Connection) {
 	if err != nil {
 		return
 	}
-	// Stream type 0 followed by SETTINGS with static QPACK only.
+	capacity := min(s.config.MaxHeaderBytes, 4096)
+	blocked := min(s.config.MaxConcurrentRequests, 4)
+	compression := &h3QPACK{table: qpack.NewTable(uint64(capacity), blocked), conn: conn, timeout: s.config.WriteTimeout}
+	// Advertise receiving capacity. Responses continue to use static QPACK.
 	_ = control.SetWriteDeadline(time.Now().Add(s.config.WriteTimeout))
 	if _, err = control.Write([]byte{0}); err != nil {
 		return
@@ -91,11 +94,13 @@ func (s *Server) serveH3Conn(ctx context.Context, conn h3Connection) {
 	if err != nil {
 		return
 	}
+	settings, _ = quicvarint.Append(append(settings, 1), uint64(capacity))
+	settings, _ = quicvarint.Append(append(settings, 7), uint64(blocked))
 	if err = writeH3Frame(control, 4, settings); err != nil {
 		return
 	}
 
-	go s.receiveH3Control(conn.Context(), conn)
+	go s.receiveH3Control(conn.Context(), conn, compression)
 	var cutoff uint64
 	for {
 		stream, err := conn.AcceptStream(ctx)
@@ -114,7 +119,7 @@ func (s *Server) serveH3Conn(ctx context.Context, conn h3Connection) {
 		case s.slots <- struct{}{}:
 			// Streams can become readable out of order.
 			cutoff = max(cutoff, stream.StreamID()+4)
-			go func() { defer func() { <-s.slots }(); s.serveH3Stream(ctx, conn, stream) }()
+			go func() { defer func() { <-s.slots }(); s.serveH3Stream(ctx, conn, stream, compression) }()
 		default:
 			rejectH3Stream(stream)
 		}
@@ -151,7 +156,7 @@ func (s *Server) drainH3Conn(conn h3Connection, control h3SendStream, cutoff uin
 	}
 }
 
-func (s *Server) receiveH3Control(ctx context.Context, conn h3Connection) {
+func (s *Server) receiveH3Control(ctx context.Context, conn h3Connection, compression *h3QPACK) {
 	var seen [4]bool
 	for {
 		stream, err := conn.AcceptUniStream(ctx)
@@ -183,17 +188,33 @@ func (s *Server) receiveH3Control(ctx context.Context, conn h3Connection) {
 				}
 				settings := bytes.NewReader(data)
 				ids := map[uint64]bool{}
+				var capacity, blocked uint64
 				for settings.Len() > 0 {
 					id, e := quicvarint.Read(settings)
-					_, v := quicvarint.Read(settings)
+					value, v := quicvarint.Read(settings)
 					if e != nil || v != nil || ids[id] || id >= 2 && id <= 5 {
 						_ = conn.CloseWithError(0x109, "invalid SETTINGS")
 						return
 					}
 					ids[id] = true
+					switch id {
+					case 1:
+						capacity = value
+					case 7:
+						blocked = value
+					}
 				}
+				compression.configureEncoder(capacity, blocked)
 			}
 			_ = stream.SetReadDeadline(time.Time{})
+			if kind == 2 {
+				compression.receiveEncoder(reader)
+				return
+			}
+			if kind == 3 {
+				compression.receiveDecoder(reader)
+				return
+			}
 			_, _ = io.Copy(io.Discard, reader)
 			if conn.Context().Err() == nil {
 				_ = conn.CloseWithError(0x104, "critical stream closed")
@@ -202,11 +223,44 @@ func (s *Server) receiveH3Control(ctx context.Context, conn h3Connection) {
 	}
 }
 
-func (s *Server) serveH3Stream(drain context.Context, conn h3Connection, stream h3Stream) {
+func (s *Server) serveH3Stream(drain context.Context, conn h3Connection, stream h3Stream, compression *h3QPACK) {
 	defer stream.CancelRead(0x100)
-	_ = stream.SetReadDeadline(time.Now().Add(s.config.ReadHeaderTimeout))
+	deadline := time.Now().Add(s.config.ReadHeaderTimeout)
+	_ = stream.SetReadDeadline(deadline)
 	reader := bufio.NewReader(stream)
-	req, err := readH3Request(reader, s.config)
+	kind, data, err := readH3Frame(reader, s.config.MaxHeaderBytes)
+	if err != nil || kind != 1 {
+		stream.CancelWrite(0x10e)
+		return
+	}
+	ctx, cancel := context.WithDeadline(stream.Context(), deadline)
+	fields, required, err := compression.table.Decode(ctx, data, s.config.MaxHeaderBytes)
+	cancel()
+	if err != nil {
+		if errors.Is(err, qpack.ErrDecompression) {
+			_ = conn.CloseWithError(0x200, "QPACK decompression failed")
+			return
+		}
+		if required != 0 {
+			_ = compression.feedback(qpack.CancelStream(stream.StreamID()), 0)
+		}
+		stream.CancelWrite(0x10e)
+		return
+	}
+	if required != 0 {
+		if err := compression.feedback(qpack.SectionAck(stream.StreamID()), required); err != nil {
+			_ = conn.CloseWithError(0x102, "QPACK feedback failed")
+			return
+		}
+	}
+	req, err := readBinaryRequest(s.config, func() (string, string, error) {
+		if len(fields) == 0 {
+			return "", "", io.EOF
+		}
+		field := fields[0]
+		fields = fields[1:]
+		return field.Name, field.Value, nil
+	})
 	if err != nil {
 		stream.CancelWrite(0x10e)
 		return
@@ -217,14 +271,14 @@ func (s *Server) serveH3Stream(drain context.Context, conn h3Connection, stream 
 		return
 	}
 	req.shutdown = drain.Done()
-	if code, err := s.respondH3(stream.Context(), conn.RemoteAddr().String(), conn.TLSState(), req, stream); err != nil {
+	if code, err := s.respondH3(stream.Context(), conn.RemoteAddr().String(), conn.TLSState(), req, stream, func(fields []qpack.HeaderField) ([]byte, error) { return compression.encode(stream.StreamID(), fields) }); err != nil {
 		stream.CancelWrite(code)
 		return
 	}
 	_ = stream.Close()
 }
 
-func (s *Server) respondH3(parent context.Context, remote string, state tls.ConnectionState, req *Request, stream h3SendStream) (uint64, error) {
+func (s *Server) respondH3(parent context.Context, remote string, state tls.ConnectionState, req *Request, stream h3SendStream, encode func([]qpack.HeaderField) ([]byte, error)) (uint64, error) {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return 0x102, err
@@ -235,7 +289,7 @@ func (s *Server) respondH3(parent context.Context, remote string, state tls.Conn
 	ctx, cancel := context.WithTimeout(parent, s.config.HandlerTimeout)
 	defer cancel()
 	req.ctx = ctx
-	response := &Response{h3: stream, header: make(Header), config: s.config, head: req.Method == "HEAD", requestID: req.RequestID}
+	response := &Response{h3: stream, h3Encode: encode, header: make(Header), config: s.config, head: req.Method == "HEAD", requestID: req.RequestID}
 	result := s.dispatch(&Context{Request: req, Response: response})
 	if result.Err == nil && ctx.Err() != nil {
 		result.Err = ctx.Err()
@@ -245,7 +299,7 @@ func (s *Server) respondH3(parent context.Context, remote string, state tls.Conn
 		if response.Committed() {
 			return 0x102, result.Err
 		}
-		response = &Response{h3: stream, header: make(Header), config: s.config, head: req.Method == "HEAD", requestID: req.RequestID}
+		response = &Response{h3: stream, h3Encode: encode, header: make(Header), config: s.config, head: req.Method == "HEAD", requestID: req.RequestID}
 		response.header.Set("content-type", "application/json; charset=utf-8")
 		_ = response.WriteHeader(500)
 		_, _ = response.Write([]byte(requestError(500)))
@@ -261,7 +315,7 @@ func readH3Request(reader *bufio.Reader, cfg Config) (*Request, error) {
 	if err != nil || kind != 1 {
 		return nil, ErrInvalidResponse
 	}
-	decode := qpack.NewDecoder().Decode(data)
+	decode := qpack.Decode(data)
 	return readBinaryRequest(cfg, func() (string, string, error) {
 		field, err := decode()
 		return field.Name, field.Value, err
@@ -413,12 +467,7 @@ func (w *Response) flushH3() (err error) {
 		return err
 	}
 	if !w.committed {
-		var block bytes.Buffer
-		enc := qpack.NewEncoder(&block)
-		write := func(name, value string) error { return enc.WriteField(qpack.HeaderField{Name: name, Value: value}) }
-		if err = write(":status", strconv.Itoa(w.Status())); err != nil {
-			return err
-		}
+		fields := []qpack.HeaderField{{Name: ":status", Value: strconv.Itoa(w.Status())}}
 		budget := w.config.MaxResponseHeaderBytes - 64
 		for name, values := range w.header {
 			if h3ConnectionField(name) {
@@ -432,25 +481,30 @@ func (w *Response) flushH3() (err error) {
 				if budget < 0 || !validValue(value) {
 					return ErrInvalidResponse
 				}
-				if err = write(name, value); err != nil {
-					return err
-				}
+				fields = append(fields, qpack.HeaderField{Name: name, Value: value})
 			}
 		}
 		if w.requestID != "" && w.header.Get("x-request-id") == "" {
-			if err = write("x-request-id", w.requestID); err != nil {
+			fields = append(fields, qpack.HeaderField{Name: "x-request-id", Value: w.requestID})
+		}
+		var block []byte
+		if w.h3Encode != nil {
+			block, err = w.h3Encode(fields)
+			if err != nil {
 				return err
 			}
+		} else {
+			block = []byte{0, 0}
+			for _, field := range fields {
+				block = qpack.Append(block, field)
+			}
 		}
-		if err = enc.Close(); err != nil {
-			return err
-		}
-		if block.Len() > w.config.MaxResponseHeaderBytes {
+		if len(block) > w.config.MaxResponseHeaderBytes {
 			return ErrInvalidResponse
 		}
 		w.status = w.Status()
 		w.started, w.committed = true, true
-		if err = writeH3Frame(w.h3, 1, block.Bytes()); err != nil {
+		if err = writeH3Frame(w.h3, 1, block); err != nil {
 			return err
 		}
 	}

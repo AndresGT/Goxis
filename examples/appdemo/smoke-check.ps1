@@ -32,16 +32,12 @@ Assert-Status 'rate limit solicitud 3' (Get-Status "$prefix/rate-limited") 429
 $slowUri = "$prefix/queued"
 $queueClient = [System.Net.Http.HttpClient]::new()
 try {
-	$firstTask = $queueClient.GetAsync($slowUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
-	Start-Sleep -Milliseconds 250
-	$secondTask = $queueClient.GetAsync($slowUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
-	Start-Sleep -Milliseconds 250
-	$rejected = $queueClient.GetAsync($slowUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-	Assert-Status 'cola llena' ([int] $rejected.StatusCode) 503
-	$firstResponse = $firstTask.GetAwaiter().GetResult()
-	$secondResponse = $secondTask.GetAwaiter().GetResult()
-	Assert-Status 'petición activa termina' ([int] $firstResponse.StatusCode) 200
-	Assert-Status 'petición en cola termina' ([int] $secondResponse.StatusCode) 200
+	$pending = @(1..5 | ForEach-Object {
+		$queueClient.GetAsync("$slowUri`?request=$_", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+	})
+	$codes = @($pending | ForEach-Object { [int] $_.GetAwaiter().GetResult().StatusCode })
+	Assert-Status 'peticiones completadas' @($codes | Where-Object { $_ -eq 200 }).Count 4
+	Assert-Status 'rechazos por cola llena' @($codes | Where-Object { $_ -eq 503 }).Count 1
 } finally {
 	$queueClient.Dispose()
 }

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/AndresGT/Goxis/internal/qpack"
 )
 
 // Response buffers until finalization or Flush. The transport owns framing;
@@ -16,6 +18,7 @@ import (
 // Flush streams the response using HTTP/1.1 chunked encoding or HTTP/3 frames.
 type Response struct {
 	h3        h3SendStream
+	h3Encode  func([]qpack.HeaderField) ([]byte, error)
 	h2        *h2ResponseWriter
 	header    Header
 	trailer   Header
