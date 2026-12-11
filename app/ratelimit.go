@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const maxRouteLimiterClients = 4096
+
 type routeRateEntry struct {
 	count   int
 	expires time.Time
@@ -28,15 +30,8 @@ func (l *routeLimiter) allow(key string, now time.Time) bool {
 	defer l.mu.Unlock()
 	entry, exists := l.clients[key]
 	if !exists || !now.Before(entry.expires) {
-		if !exists && len(l.clients) >= 4096 {
-			for client, item := range l.clients {
-				if !now.Before(item.expires) {
-					delete(l.clients, client)
-				}
-			}
-			if len(l.clients) >= 4096 {
-				return false
-			}
+		if !exists && len(l.clients) >= maxRouteLimiterClients {
+			l.evict(now)
 		}
 		entry = routeRateEntry{expires: now.Add(time.Minute)}
 	}
@@ -47,6 +42,24 @@ func (l *routeLimiter) allow(key string, now time.Time) bool {
 	entry.count++
 	l.clients[key] = entry
 	return true
+}
+
+func (l *routeLimiter) evict(now time.Time) {
+	var oldestKey string
+	var oldestExpires time.Time
+	found := false
+	for client, item := range l.clients {
+		if !now.Before(item.expires) {
+			delete(l.clients, client)
+			continue
+		}
+		if !found || item.expires.Before(oldestExpires) {
+			oldestKey, oldestExpires, found = client, item.expires, true
+		}
+	}
+	if found && len(l.clients) >= maxRouteLimiterClients {
+		delete(l.clients, oldestKey)
+	}
 }
 
 func remoteIP(remoteAddr string) string {
