@@ -510,7 +510,7 @@ func (w *Response) flushH3() (err error) {
 	}
 	w.streaming = true
 	if w.buffer.Len() > 0 {
-		err = writeH3Frame(w.h3, 0, w.buffer.Bytes())
+		err = writeH3Frame(w.body(), 0, w.buffer.Bytes())
 		w.buffer.Reset()
 	}
 	return err

@@ -118,7 +118,7 @@ func (w *Response) Write(data []byte) (int, error) {
 		return 0, err
 	}
 	if w.h3 != nil {
-		w.err = writeH3Frame(w.h3, 0, data)
+		w.err = writeH3Frame(w.body(), 0, data)
 		if w.err != nil {
 			return 0, w.err
 		}
@@ -128,7 +128,7 @@ func (w *Response) Write(data []byte) (int, error) {
 		w.err = err
 		return 0, err
 	}
-	n, err := w.wire.Write(data)
+	n, err := w.body().Write(data)
 	if err == nil {
 		_, err = w.wire.WriteString("\r\n")
 	}
@@ -237,7 +237,7 @@ func (w *Response) Flush() error {
 				w.err = err
 				return err
 			}
-			if _, err := w.wire.Write(w.buffer.Bytes()); err != nil {
+			if _, err := w.body().Write(w.buffer.Bytes()); err != nil {
 				w.err = err
 				return err
 			}
@@ -276,7 +276,7 @@ func (w *Response) finish() error {
 			return err
 		}
 		if !w.head && !w.noBody() {
-			if _, err := w.wire.Write(w.buffer.Bytes()); err != nil {
+			if _, err := w.body().Write(w.buffer.Bytes()); err != nil {
 				return err
 			}
 		}

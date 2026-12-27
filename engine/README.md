@@ -75,8 +75,14 @@ Los valores negativos son inválidos. Se pueden ajustar antes de crear el servid
 | Solicitudes por conexión | 100 |
 | Cabeceras / handshake TLS | 5 s |
 | Cuerpo / contexto del handler | 30 s |
-| Escritura | 10 s |
+| Escritura sin avance | 10 s |
 | Conexión persistente inactiva | 60 s |
+
+En HTTP/1.1 y HTTP/3, el plazo de escritura se renueva mientras el transporte
+acepta datos del cuerpo. Cada escritura tiene además un máximo total, igual al
+plazo más el tiempo que requiere su tamaño a 32 KiB/s, para que un cliente muy
+lento no retenga un handler. En HTTP/2, la espera de crédito para enviar el
+cuerpo se limita con el plazo del handler.
 
 Se rechazan nuevas conexiones que superen el límite, cerrándolas sin leerlas.
 Con handlers saturados se responde 503 y se cierra; no hay cola ilimitada.
