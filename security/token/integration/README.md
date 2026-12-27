@@ -5,7 +5,7 @@ El módulo principal de Goxis no incorpora esas dependencias. `go test ./...` de
 la raíz no recorre módulos anidados: ejecuta este módulo explícitamente.
 
 Usa bases **dedicadas y desechables**: la suite elimina y recrea
-`goxis_refresh_tokens`. No ejecutes dos copias de la suite contra la misma base.
+`goxis_refresh_tokens` y `goxis_access_revocations`. No ejecutes dos copias de la suite contra la misma base.
 No configura ni modifica bases de producción.
 
 ```sh

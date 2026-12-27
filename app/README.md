@@ -67,7 +67,32 @@ Cada ruta puede fijar controles propios:
     Protected: true, MaxConcurrent: 2, QueueLimit: 8, RateLimit: 10}
 ```
 
-`RateLimit` limita solicitudes por usuario autenticado por minuto y ruta cuando el `Authorizer` implementa `IdentityAuthenticator`; si no hay una identidad verificada, usa la IP del cliente. `middleware.RBAC` valida el access token antes de consumir el cupo y deja `Claims.UserID` disponible en `Context.Identity()`. Los tokens sin validar y los refresh tokens no se usan como identidad. `MaxConcurrent` limita handlers en ejecución; `QueueLimit` limita los que esperan. Al llenarse la cola se responde 503 y al superar rate limit, 429. Estos contadores viven en memoria, por ruta y por instancia.
+`RateLimit` limita solicitudes por usuario autenticado por minuto y ruta cuando el `Authorizer` implementa `IdentityAuthenticator`; si no hay una identidad verificada, usa la IP del cliente. `middleware.RBAC` valida el access token antes de consumir el cupo y deja `Claims.UserID` disponible en `Context.Identity()`. Los tokens sin validar y los refresh tokens no se usan como identidad. `MaxConcurrent` limita handlers en ejecución; `QueueLimit` limita los que esperan. Al llenarse la cola se responde 503 y al superar rate limit, 429. Por defecto estos contadores viven en memoria, por ruta y por instancia.
+
+### Rate limit compartido entre instancias
+
+Con varias instancias, configura un almacén común. Goxis incluye uno para Redis
+que no añade dependencias; para otro backend implementa `goxis.RateLimitStore`:
+
+```go
+limits, err := goxis.NewRedisRateLimitStore(
+    func(ctx context.Context, script string, keys []string, args ...any) (any, error) {
+        return redisClient.Eval(ctx, script, keys, args...).Result()
+    },
+    "goxis:production:ratelimit", // un prefijo distinto por aplicación
+)
+if err != nil { return err }
+app := goxis.New(goxis.WithRateLimitStore(limits))
+```
+
+- Las rutas no cambian: `RateLimit` pasa a ser el total de todas las instancias.
+- Cada solicitud a una ruta con `RateLimit` hace una consulta a Redis.
+- Si Redis falla, cada instancia usa sus contadores locales, avisa en el log y
+  vuelve a intentarlo a los 5 segundos. El tráfico sigue limitado, pero por instancia.
+- El contexto de cada consulta vence a los 500 ms. Comprueba que tu cliente lo
+  respeta; en go-redis requiere `ContextTimeoutEnabled: true`.
+- `MaxConcurrent` y `QueueLimit` siguen siendo por instancia: protegen los recursos
+  de cada proceso.
 
 El panel administrativo incluye la vista **Colas**, que muestra handlers activos, solicitudes en espera, rechazos por cola llena y cancelaciones mientras esperan. También conserva hasta 100 fallos por ruta con motivo, IP, URL saneada y Request ID. `queue_full` corresponde a una respuesta 503; `request_canceled_while_waiting` indica que el cliente cerró la solicitud antes de ser admitido. Esta vista se actualiza por SSE y los datos son volátiles: se reinician con el proceso.
 

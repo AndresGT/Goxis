@@ -26,10 +26,12 @@ var (
 	ErrUnauthenticated          = errors.New("goxis: unauthenticated")
 	ErrForbidden                = errors.New("goxis: forbidden")
 	ErrAccessControlUnavailable = errors.New("goxis: access control is not configured")
-	ErrRateLimitExceeded        = errors.New("goxis: rate limit exceeded")
-	ErrQueueFull                = errors.New("goxis: request queue is full")
-	ErrInvalidRoute             = errors.New("goxis: invalid route")
-	ErrDuplicateRoute           = errors.New("goxis: duplicate route")
+	// ErrAuthenticationUnavailable means credentials could not be checked now.
+	ErrAuthenticationUnavailable = errors.New("goxis: authentication is temporarily unavailable")
+	ErrRateLimitExceeded         = errors.New("goxis: rate limit exceeded")
+	ErrQueueFull                 = errors.New("goxis: request queue is full")
+	ErrInvalidRoute              = errors.New("goxis: invalid route")
+	ErrDuplicateRoute            = errors.New("goxis: duplicate route")
 )
 
 // Handler processes a request using Goxis' framework-owned Context.
@@ -82,6 +84,7 @@ type App struct {
 	serverConfig    HTTPServerConfig
 	adminPanel      *adminPanel
 	metrics         *requestMetrics
+	rateStore       *sharedRateLimit
 }
 
 // New creates an application.
@@ -319,8 +322,16 @@ func (app *App) serveRoutes(writer ResponseWriter, request *engine.Request, timi
 			} else {
 				key = "ip:" + remoteIP(request.RemoteAddr)
 			}
-			if !entry.limiter.allow(key, time.Now()) {
-				ctx.Writer.Header().Set("Retry-After", "60")
+			var allowed, shared bool
+			var retryAfter time.Duration
+			if app.rateStore != nil {
+				allowed, retryAfter, shared = app.rateStore.allow(ctx.Request.Context(), entry.method+" "+entry.path+"\n"+key, entry.rateLimit)
+			}
+			if !shared {
+				allowed, retryAfter = entry.limiter.allow(key, time.Now()), rateLimitWindow
+			}
+			if !allowed {
+				ctx.Writer.Header().Set("Retry-After", retryAfterSeconds(retryAfter))
 				writeAppError(ctx.Writer, ErrRateLimitExceeded)
 				return nil
 			}
@@ -414,7 +425,7 @@ func writeAppError(writer ResponseWriter, err error) {
 		status, code = engine.StatusMethodNotAllowed, "method_not_allowed"
 	case errors.Is(err, ErrRateLimitExceeded):
 		status, code = 429, "rate_limit_exceeded"
-	case errors.Is(err, ErrQueueFull):
+	case errors.Is(err, ErrQueueFull), errors.Is(err, ErrAuthenticationUnavailable):
 		status, code = engine.StatusServiceUnavailable, "service_unavailable"
 	}
 	writeJSONError(writer, status, code)

@@ -98,7 +98,7 @@ func (r *RBAC) Authenticate(ctx *goxis.Context) error {
 	}
 	claims, err := r.manager.ValidateAccessToken(parts[1])
 	if err != nil {
-		return goxis.ErrUnauthenticated
+		return authenticationError(err)
 	}
 	setClaims(ctx, claims)
 	ctx.SetAuthenticatedIdentity(claims.UserID)

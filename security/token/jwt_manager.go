@@ -18,6 +18,7 @@ type JWTConfig struct {
 	Issuer               string
 	Audience             []string
 	Store                RefreshStore
+	AccessRevocations    AccessRevocationStore // Optional; see Config.
 }
 
 // JWTManager exposes the simple claims-oriented token API. The wire format is
@@ -53,6 +54,8 @@ func NewJWTManager(cfg JWTConfig) (*JWTManager, error) {
 		EncryptionKeyID: "1",
 		EncryptionKeys:  map[string][]byte{"1": encKey[:]},
 		Store:           cfg.Store,
+
+		AccessRevocations: cfg.AccessRevocations,
 	})
 	if err != nil {
 		return nil, err
@@ -99,7 +102,7 @@ func (m *JWTManager) ValidateToken(raw string) (Claims, error) {
 	if err == nil {
 		return claims, nil
 	}
-	if errors.Is(err, ErrExpired) {
+	if errors.Is(err, ErrExpired) || errors.Is(err, ErrRevoked) || errors.Is(err, ErrRevocationUnavailable) {
 		return Claims{}, err
 	}
 	return m.manager.Validate(raw, RefreshToken)
@@ -149,6 +152,11 @@ func (m *JWTManager) generate(input Claims, typ TokenType) (string, error) {
 	}
 	claims.UserID, claims.Email, claims.CustomData = userID, input.Email, input.CustomData
 	claims.Roles, claims.Permissions = input.Roles, input.Permissions
+	if typ == AccessToken {
+		if claims.AccessVersion, err = m.manager.accessVersion(userID, input.SessionID); err != nil {
+			return "", err
+		}
+	}
 	raw, err := m.manager.seal(claims)
 	if err != nil {
 		return "", err

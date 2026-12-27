@@ -24,13 +24,18 @@ func NewRedisStore(eval RedisEvalFunc, prefix string) (*RedisStore, error) {
 		prefix = "goxis:security:refresh"
 	}
 	records := prefix + ":records"
-	// Redis Cluster requires the keys of a script in one slot. A key without a
-	// hash tag shares its slot with keys that use its whole name as the tag.
-	base := "{" + records + "}"
-	if _, rest, ok := strings.Cut(records, "{"); ok && strings.Index(rest, "}") > 0 {
-		base = records
-	}
+	base := redisSlot(records)
 	return &RedisStore{eval: eval, keys: []string{records, base + ":expiry", base + ":index"}}, nil
+}
+
+// redisSlot returns a base for keys that share the slot of name, as Redis
+// Cluster requires for the keys of a script. A key without a hash tag shares
+// its slot with keys that use its whole name as the tag.
+func redisSlot(name string) string {
+	if _, rest, ok := strings.Cut(name, "{"); ok && strings.Index(rest, "}") > 0 {
+		return name
+	}
+	return "{" + name + "}"
 }
 
 // redisPrelude maintains three keys: a hash with every record, a sorted set

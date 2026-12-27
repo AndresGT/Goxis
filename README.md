@@ -86,7 +86,7 @@ func RegisterProductRoutes(api *goxis.Group) error {
 }
 ```
 
-Cada ruta puede definir `Protected`, `Roles`, `Permissions`, `RateLimit`, `MaxConcurrent` y `QueueLimit`. El rate limit se aplica por usuario autenticado cuando el authorizer valida una identidad; sin identidad válida, usa la IP de `RemoteAddr`. Los límites y colas son locales al proceso y a cada instancia. El exceso de rate limit responde `429`; una cola llena responde `503`.
+Cada ruta puede definir `Protected`, `Roles`, `Permissions`, `RateLimit`, `MaxConcurrent` y `QueueLimit`. El rate limit se aplica por usuario autenticado cuando el authorizer valida una identidad; sin identidad válida, usa la IP de `RemoteAddr`. Por defecto los límites cuentan por instancia; `goxis.WithRateLimitStore` los comparte entre varias. Las colas siempre son locales al proceso. El exceso de rate limit responde `429`; una cola llena responde `503`.
 
 Los grupos heredan middleware y políticas. Los roles y permisos heredados no se eliminan en grupos hijos. Consulta [app/README.md](app/README.md) para el comportamiento completo del router, handlers, servidor, colas y panel.
 
@@ -119,7 +119,7 @@ Los paquetes de seguridad se encuentran en `security/`:
 - `security/audit`: eventos, filtros y exportación en memoria a CSV, JSON o NDJSON.
 - `security`: niveles y errores comunes.
 
-Goxis implementa su formato de token con primitivas criptográficas estándar; no usa una biblioteca JWT externa. Antes de producción, define gestión/rotación de claves, persistencia compartida para varias instancias y expiraciones apropiadas. La revocación de refresh no invalida access tokens ya emitidos antes de que expiren. La guía de cada paquete documenta configuración y límites:
+Goxis implementa su formato de token con primitivas criptográficas estándar; no usa una biblioteca JWT externa. Antes de producción, define gestión/rotación de claves, persistencia compartida para varias instancias y expiraciones apropiadas. Por defecto, revocar no invalida los access tokens ya emitidos hasta que expiran; configura `AccessRevocations` para que tenga efecto inmediato. La guía de cada paquete documenta configuración y límites:
 
 - [Tokens y sesiones](security/token/README.md)
 - [Crypto](security/crypto/README.md)
@@ -145,7 +145,7 @@ y el [alcance del motor](engine/README.md).
 
 El panel opcional se sirve desde el mismo listener, por defecto en `/_goxis/admin`. Incluye logs, políticas y prueba interactiva de rutas, historial reciente, colas y métricas del proceso Go. **Rendimiento → Protocolos activos** muestra los endpoints del proceso y distingue los de laboratorio. Usa una sesión de cookie `HttpOnly` y un flujo SSE para actualizar la interfaz; las rutas del panel se excluyen de los access logs y de las métricas de la API.
 
-Configúralo con `goxis.WithAdminPanel(...)`, un hash de contraseña y un `TokenManager` con secreto persistente. En HTTPS directo, Goxis marca la cookie `Secure`; detrás de un proxy que termina TLS, establece `SecureCookie: true`. Las métricas y el historial de solicitudes son muestras en memoria; los logs pueden persistir en archivo. El almacenamiento de colas y rate limits también es por proceso.
+Configúralo con `goxis.WithAdminPanel(...)`, un hash de contraseña y un `TokenManager` con secreto persistente. En HTTPS directo, Goxis marca la cookie `Secure`; detrás de un proxy que termina TLS, establece `SecureCookie: true`. Las métricas y el historial de solicitudes son muestras en memoria; los logs pueden persistir en archivo. Las colas son por proceso y los rate limits también, salvo que configures `goxis.WithRateLimitStore`.
 
 `examples/appdemo` usa `admin/admin` solo para desarrollo local. No reutilices esas credenciales ni sus secretos de ejemplo. Consulta [app/README.md](app/README.md#panel-local-de-administración) y [examples/appdemo/README.md](examples/appdemo/README.md). El demo incluye una [comparación de latencia y rechazos al cambiar la concurrencia](examples/appdemo/README.md#comparar-uno-y-dos-lugares-en-cola).
 

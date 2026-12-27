@@ -53,6 +53,8 @@ type Claims struct {
 	ExpiresAt   int64          `json:"exp"`
 	Roles       []string       `json:"roles,omitempty"`
 	Permissions []string       `json:"permissions,omitempty"`
+	// AccessVersion is set by the manager when AccessRevocations is configured.
+	AccessVersion int64 `json:"rev,omitempty"`
 }
 
 type Config struct {
@@ -68,6 +70,10 @@ type Config struct {
 	EncryptionKeys   map[string][]byte // AES-256 keys, exactly 32 bytes
 	Store            RefreshStore      // Required to issue/rotate refresh tokens.
 	Now              func() time.Time  // Optional clock hook.
+	// AccessRevocations is optional. With it, RevokeUser and RevokeSession also
+	// invalidate issued access tokens, and validating one queries the store.
+	// Every manager that shares users needs the same store and AccessTTL.
+	AccessRevocations AccessRevocationStore
 }
 
 type Manager struct{ cfg Config }
@@ -167,6 +173,9 @@ func (m *Manager) Issue(opts IssueOptions) (Pair, error) {
 	if err != nil {
 		return Pair{}, err
 	}
+	if accessClaims.AccessVersion, err = m.accessVersion(opts.UserID, opts.SessionID); err != nil {
+		return Pair{}, err
+	}
 	refreshClaims, err := m.claims(opts, now, m.cfg.RefreshTTL, RefreshToken, family)
 	if err != nil {
 		return Pair{}, err
@@ -207,6 +216,10 @@ func (m *Manager) Refresh(raw string) (Pair, error) {
 	if err != nil {
 		return Pair{}, err
 	}
+	// Read before rotating: a revocation that happens in between must win.
+	if newAccess.AccessVersion, err = m.accessVersion(c.Subject, c.SessionID); err != nil {
+		return Pair{}, err
+	}
 	access, err := m.seal(newAccess)
 	if err != nil {
 		return Pair{}, err
@@ -218,6 +231,12 @@ func (m *Manager) Refresh(raw string) (Pair, error) {
 	status, err := m.cfg.Store.Rotate(hashID(c.TokenID), recordFor(newRefresh))
 	if err != nil {
 		return Pair{}, fmt.Errorf("token: rotate refresh token: %w", err)
+	}
+	if status == RotationReuseDetected {
+		// Someone else holds a token of this session.
+		return Pair{}, errors.Join(ErrRefreshRejected, m.revokeAccess(func(s AccessRevocationStore, ttl time.Duration) error {
+			return s.RevokeSession(c.SessionID, ttl)
+		}))
 	}
 	if status != RotationSucceeded {
 		return Pair{}, ErrRefreshRejected
@@ -265,26 +284,43 @@ func (m *Manager) Validate(raw string, expected TokenType) (Claims, error) {
 	if err != nil {
 		return zero, ErrInvalidToken
 	}
-	return m.verifyJWS(string(plain), expected)
+	c, err := m.verifyJWS(string(plain), expected)
+	if err == nil && expected == AccessToken {
+		err = m.checkAccess(c)
+	}
+	if err != nil {
+		return zero, err
+	}
+	return c, nil
 }
 
 // ValidateAccessToken is the validator-only API used by HTTP authorization
-// middleware. It does not require a signing key or refresh store.
+// middleware. It does not require a signing key or refresh store. With
+// AccessRevocations it can also return ErrRevoked or ErrRevocationUnavailable.
 func (m *Manager) ValidateAccessToken(raw string) (Claims, error) {
 	return m.Validate(raw, AccessToken)
 }
 
+// RevokeUser revokes the user's refresh tokens and, with AccessRevocations, the
+// access tokens issued so far. After an error the revocation may be partial.
 func (m *Manager) RevokeUser(userID string) error {
 	if m.cfg.Store == nil {
 		return errors.New("token: refresh store is required")
 	}
-	return m.cfg.Store.RevokeUser(userID)
+	// Refresh tokens go first, so none can obtain the new access version.
+	return errors.Join(m.cfg.Store.RevokeUser(userID), m.revokeAccess(func(s AccessRevocationStore, ttl time.Duration) error {
+		return s.RevokeUser(userID, ttl)
+	}))
 }
+
+// RevokeSession is RevokeUser for a single session.
 func (m *Manager) RevokeSession(sessionID string) error {
 	if m.cfg.Store == nil {
 		return errors.New("token: refresh store is required")
 	}
-	return m.cfg.Store.RevokeSession(sessionID)
+	return errors.Join(m.cfg.Store.RevokeSession(sessionID), m.revokeAccess(func(s AccessRevocationStore, ttl time.Duration) error {
+		return s.RevokeSession(sessionID, ttl)
+	}))
 }
 
 func (m *Manager) claims(o IssueOptions, now time.Time, ttl time.Duration, typ TokenType, family string) (Claims, error) {

@@ -256,7 +256,7 @@ userID := claims.Subject
 roles := claims.Roles
 ```
 
-`Validate` comprueba la estructura JOSE, algoritmos permitidos, `kid`, autenticidad de cifrado, firma, emisor, audiencia, tipo, fechas y expiración. No consulta el `RefreshStore`. Eso permite validar access tokens sin estado compartido. Una validación correcta no significa que el usuario siga activo en la base de datos; esa política pertenece al servicio.
+`Validate` comprueba la estructura JOSE, algoritmos permitidos, `kid`, autenticidad de cifrado, firma, emisor, audiencia, tipo, fechas y expiración. No consulta el `RefreshStore`; solo consulta `AccessRevocations` si está configurado. Eso permite validar access tokens sin estado compartido cuando no se configura. Una validación correcta no significa que el usuario siga activo en la base de datos; esa política pertenece al servicio.
 
 Para extraer un dato puntual como `tenant_id` de `CustomData` desde la capa de servicios, valida primero el token y comprueba su tipo. El ejemplo completo está en [`examples/servicestokendemo`](../../examples/servicestokendemo):
 
@@ -287,7 +287,32 @@ if err := manager.RevokeUser(userID); err != nil {
 }
 ```
 
-La revocación del almacén bloquea renovaciones futuras; los access ya emitidos siguen válidos hasta `exp` si los servicios solo verifican criptografía localmente. Para revocación inmediata de access, usa access TTL corto y agrega una consulta de sesión/introspección compartida a la autorización de rutas sensibles.
+Por defecto, la revocación solo bloquea renovaciones futuras: los access ya emitidos siguen válidos hasta `exp`.
+
+### Revocación inmediata de access tokens
+
+Configura `AccessRevocations` para que `RevokeUser` y `RevokeSession` invaliden también los access ya emitidos:
+
+```go
+revocations, err := token.NewRedisAccessRevocations(evalRedis, "goxis:production:security:revoked")
+// o token.NewSQLAccessRevocations(db, token.Postgres)
+// o token.NewMemoryAccessRevocations(), solo para un proceso
+if err != nil { return err }
+
+manager, err := token.NewJWTManager(token.JWTConfig{
+    // Secreto, duraciones...
+    Store: redisStore,
+    AccessRevocations: revocations,
+})
+```
+
+- Funciona igual en `token.Config`. Usa el mismo almacén y el mismo `AccessTTL` en **todos** los servicios que emiten, revocan o validan. Un validador sin él sigue aceptando tokens revocados, y los tokens de un emisor sin él se rechazan tras revocar al usuario.
+- Tras `RevokeUser`, el usuario puede iniciar sesión de nuevo de inmediato. Una sesión revocada no se recupera: usa otro `SessionID`.
+- Si se detecta la reutilización de un refresh, se invalidan también los access de esa sesión.
+- Validar un access hace una consulta al almacén. Si falla, el token **no** se acepta: `Validate` devuelve `ErrRevocationUnavailable` y `RequireAuth`/`RBAC` responden 503 en lugar de 401.
+- Si `RevokeUser` o `RevokeSession` devuelve un error, la revocación puede ser parcial: repítela.
+- Redis borra solo los registros caducados y necesita `noeviction`; si expulsa uno, el token vuelve a valer. En SQL, ejecuta `SchemaSQL()` en tus migraciones y llama a `DeleteExpired()` de forma periódica.
+- Una solicitud que ya pasó la autenticación termina con normalidad.
 
 ## Almacenamiento de refresh
 
@@ -452,7 +477,8 @@ completa. No se ocultan errores ni se hacen reintentos automáticos.
 El bloqueo se toma por token, no por familia. Esta corrección cubre la
 reutilización concurrente del **mismo** refresh; no añade serialización familiar
 para rotaciones de distintos descendientes simultáneas con revocaciones. Los
-access tokens ya emitidos mantienen su expiración habitual.
+access tokens ya emitidos mantienen su expiración habitual, salvo que se
+configure `AccessRevocations`.
 
 Las integraciones reales y sus dependencias están aisladas en
 [`integration`](integration/README.md); no añaden drivers al módulo principal.

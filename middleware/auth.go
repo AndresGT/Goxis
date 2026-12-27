@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"strings"
 
 	goxis "github.com/AndresGT/Goxis/app"
@@ -38,13 +39,22 @@ func RequireAuth(manager AccessTokenValidator) goxis.Middleware {
 			}
 			claims, err := manager.ValidateAccessToken(parts[1])
 			if err != nil {
-				return goxis.ErrUnauthenticated
+				return authenticationError(err)
 			}
 			setClaims(ctx, claims)
 			ctx.SetAuthenticatedIdentity(claims.UserID)
 			return next(ctx)
 		}
 	}
+}
+
+// authenticationError separates a rejected token from one that could not be
+// checked, so clients do not discard valid credentials during an outage.
+func authenticationError(err error) error {
+	if errors.Is(err, token.ErrRevocationUnavailable) {
+		return goxis.ErrAuthenticationUnavailable
+	}
+	return goxis.ErrUnauthenticated
 }
 
 // ClaimsFromContext retrieves claims previously attached by RequireAuth.
