@@ -1,6 +1,7 @@
 package goxis
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -18,21 +19,56 @@ type HTTPServerConfig struct {
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
 	MaxHeaderBytes    int
+	// HandlerTimeout cancels the request context. It also bounds streaming
+	// responses such as SSE, so raise it for long-lived connections.
+	HandlerTimeout time.Duration
+	// MaxBodyBytes and MaxResponseBytes apply to each request. Responses count
+	// every byte written, including streamed ones.
+	MaxBodyBytes     int
+	MaxResponseBytes int
+	// MaxConcurrentRequests bounds running handlers and MaxConnections bounds
+	// open connections. Each native server applies its own limits.
+	MaxConcurrentRequests int
+	MaxConnections        int
 }
 
 // DefaultHTTPServerConfig returns bounded defaults for a JSON API server.
 func DefaultHTTPServerConfig() HTTPServerConfig {
+	native := engine.DefaultConfig()
 	return HTTPServerConfig{
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    1 << 20,
+
+		HandlerTimeout:        native.HandlerTimeout,
+		MaxBodyBytes:          native.MaxBodyBytes,
+		MaxResponseBytes:      native.MaxResponseBytes,
+		MaxConcurrentRequests: native.MaxConcurrentRequests,
+		MaxConnections:        native.MaxConnections,
 	}
 }
 
+// effective replaces zero values with the defaults applied by the engine.
+func (config HTTPServerConfig) effective() HTTPServerConfig {
+	native := engine.DefaultConfig()
+	config.ReadHeaderTimeout = cmp.Or(config.ReadHeaderTimeout, native.ReadHeaderTimeout)
+	config.ReadTimeout = cmp.Or(config.ReadTimeout, native.ReadBodyTimeout)
+	config.WriteTimeout = cmp.Or(config.WriteTimeout, native.WriteTimeout)
+	config.IdleTimeout = cmp.Or(config.IdleTimeout, native.IdleTimeout)
+	config.MaxHeaderBytes = cmp.Or(config.MaxHeaderBytes, native.MaxHeaderBytes)
+	config.HandlerTimeout = cmp.Or(config.HandlerTimeout, native.HandlerTimeout)
+	config.MaxBodyBytes = cmp.Or(config.MaxBodyBytes, native.MaxBodyBytes)
+	config.MaxResponseBytes = cmp.Or(config.MaxResponseBytes, native.MaxResponseBytes)
+	config.MaxConcurrentRequests = cmp.Or(config.MaxConcurrentRequests, native.MaxConcurrentRequests)
+	config.MaxConnections = cmp.Or(config.MaxConnections, native.MaxConnections)
+	return config
+}
+
 func (config HTTPServerConfig) validate() error {
-	if config.ReadHeaderTimeout < 0 || config.ReadTimeout < 0 || config.WriteTimeout < 0 || config.IdleTimeout < 0 || config.MaxHeaderBytes < 0 {
+	if config.ReadHeaderTimeout < 0 || config.ReadTimeout < 0 || config.WriteTimeout < 0 || config.IdleTimeout < 0 || config.MaxHeaderBytes < 0 ||
+		config.HandlerTimeout < 0 || config.MaxBodyBytes < 0 || config.MaxResponseBytes < 0 || config.MaxConcurrentRequests < 0 || config.MaxConnections < 0 {
 		return errors.New("goxis: HTTP server limits cannot be negative")
 	}
 	return nil

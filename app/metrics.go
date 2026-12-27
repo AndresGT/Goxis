@@ -123,6 +123,11 @@ type runtimeSnapshot struct {
 	WriteTimeoutMS      int64                   `json:"http_write_timeout_ms"`
 	IdleTimeoutMS       int64                   `json:"http_idle_timeout_ms"`
 	MaxHeaderBytes      int                     `json:"http_max_header_bytes"`
+	HandlerTimeoutMS    int64                   `json:"http_handler_timeout_ms"`
+	MaxBodyBytes        int                     `json:"http_max_body_bytes"`
+	MaxResponseBytes    int                     `json:"http_max_response_bytes"`
+	MaxConcurrent       int                     `json:"http_max_concurrent_requests"`
+	MaxConnections      int                     `json:"http_max_connections"`
 }
 
 func snapshotRuntime(app *App) runtimeSnapshot {
@@ -149,13 +154,18 @@ func snapshotRuntime(app *App) runtimeSnapshot {
 	}
 	if app != nil {
 		app.mu.RLock()
-		config := app.serverConfig
+		config := app.serverConfig.effective()
 		app.mu.RUnlock()
 		snapshot.ReadHeaderTimeoutMS = config.ReadHeaderTimeout.Milliseconds()
 		snapshot.ReadTimeoutMS = config.ReadTimeout.Milliseconds()
 		snapshot.WriteTimeoutMS = config.WriteTimeout.Milliseconds()
 		snapshot.IdleTimeoutMS = config.IdleTimeout.Milliseconds()
 		snapshot.MaxHeaderBytes = config.MaxHeaderBytes
+		snapshot.HandlerTimeoutMS = config.HandlerTimeout.Milliseconds()
+		snapshot.MaxBodyBytes = config.MaxBodyBytes
+		snapshot.MaxResponseBytes = config.MaxResponseBytes
+		snapshot.MaxConcurrent = config.MaxConcurrentRequests
+		snapshot.MaxConnections = config.MaxConnections
 	}
 	return snapshot
 }

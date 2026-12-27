@@ -38,6 +38,8 @@ func (app *App) NewNativeServer() (*engine.Server, error) {
 		ReadHeaderTimeout:    cfg.ReadHeaderTimeout, ReadBodyTimeout: cfg.ReadTimeout,
 		WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout,
 		MaxHeaderBytes: cfg.MaxHeaderBytes, HTTP3Port: http3Port,
+		HandlerTimeout: cfg.HandlerTimeout, MaxBodyBytes: cfg.MaxBodyBytes, MaxResponseBytes: cfg.MaxResponseBytes,
+		MaxConcurrentRequests: cfg.MaxConcurrentRequests, MaxConnections: cfg.MaxConnections,
 	}
 	if native.MaxHeaderBytes > 0 && native.MaxHeaderBytes < engine.DefaultConfig().MaxRequestLineBytes {
 		native.MaxRequestLineBytes = native.MaxHeaderBytes

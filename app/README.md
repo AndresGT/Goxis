@@ -91,6 +91,27 @@ La IP se obtiene de `RemoteAddr`; Goxis no confía en `X-Forwarded-For` sin conf
 
 `app.Run(":8080")` inicia el listener con timeouts y límites de cabecera seguros. Ajusta esos valores con `WithHTTPServerConfig`; cero selecciona los límites predeterminados del motor.
 
+| Campo | `goxis.New()` | Efecto |
+| --- | --- | --- |
+| `HandlerTimeout` | 30 s | Cancela el contexto del handler. También limita SSE y, en HTTP/2, el envío del cuerpo. |
+| `MaxBodyBytes` | 1 MiB | Cuerpo de cada solicitud. |
+| `MaxResponseBytes` | 8 MiB | Total de cada respuesta, incluido el streaming. |
+| `MaxConcurrentRequests` | 64 | Handlers simultáneos. En HTTP/2 hay además un máximo de 16 por conexión. |
+| `MaxConnections` | 256 | Conexiones abiertas. TCP y QUIC se cuentan por separado. |
+
+Parte de los valores predeterminados y cambia solo lo necesario:
+
+```go
+config := goxis.DefaultHTTPServerConfig()
+config.HandlerTimeout = 10 * time.Minute // streams SSE largos
+config.MaxBodyBytes = 10 << 20
+app := goxis.New(goxis.WithHTTPServerConfig(config))
+```
+
+Estos límites se aplican a todas las rutas. Los cuerpos se guardan en memoria:
+calcula `MaxBodyBytes` junto con la concurrencia. Cada stream SSE ocupa un
+handler mientras está abierto.
+
 Para controlar el apagado ordenado, crea el servidor con `NewNativeServer`, inicia `Serve` en una goroutine y llama `Shutdown(ctx)` cuando recibas la señal de cierre:
 
 ```go
