@@ -1,6 +1,7 @@
 package quiclab
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -109,5 +110,36 @@ func TestLiveStreamCreditRecyclesCompletedStreams(t *testing.T) {
 	}
 	if len(s.incoming) != 0 || len(s.closedStreams[0]) != 1 || s.localCounts[0] != 128+streamCount {
 		t.Fatalf("stream state did not compact: %v, %v", s.incoming, s.closedStreams)
+	}
+}
+
+// Clients such as curl advertise zero bidirectional streams. That limit covers
+// streams opened by the server, not responses on client-initiated streams.
+func TestLiveStreamRespondsWithoutPeerStreamCredit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Connection{ctx: ctx, streams: make(map[uint64]*Stream), changed: make(chan struct{})}
+	s := newStreamSession(StreamExchange{live: c}, true)
+	s.peer = flowLimits{connection: streamWindow, bidiLocal: streamWindow, uni: streamWindow}
+	if _, err := s.direction(0); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint64{0, 3} { // client request and server-initiated stream
+		stream := c.newStream(id)
+		if _, err := stream.Write([]byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		_ = stream.Close()
+	}
+	want := append(intsFrame(0x0f, 0, 0, 2), "ok"...)
+	frames, err := s.pollApplication()
+	if err != nil || len(frames) != 1 || !bytes.Equal(frames[0], want) {
+		t.Fatalf("without stream credit: %x, %v; want only %x", frames, err, want)
+	}
+	s.peer.uniCount = 1
+	want = append(intsFrame(0x0f, 3, 0, 2), "ok"...)
+	frames, err = s.pollApplication()
+	if err != nil || len(frames) != 1 || !bytes.Equal(frames[0], want) {
+		t.Fatalf("after stream credit: %x, %v; want %x", frames, err, want)
 	}
 }

@@ -224,7 +224,8 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 		}
 		id := w.message.ID
 		limit, count := s.sendCredit(id)
-		if id/4 >= count {
+		// The peer's stream count only limits streams opened by this endpoint.
+		if s.local(id) && id/4 >= count {
 			keep = append(keep, w)
 			continue
 		}
