@@ -27,14 +27,23 @@ jobs:
           if [ -n "$files" ]; then echo "$files"; exit 1; fi
       - run: go vet ./...
       - run: go build ./...
-      - run: go test -race ./...
+      - name: Tests
+        shell: bash # Enables pipefail.
+        run: go test -race ./... 2>&1 | tee "$RUNNER_TEMP/output.log"
       - name: Short stress run
         working-directory: tools/stress/client
+        shell: bash
         run: |
+          exec > >(tee "$RUNNER_TEMP/output.log") 2>&1
           go vet ./...
           go run . -race -d 3s -soak 20s -run overload,ratelimit,loss,soak,shutdown
           # The race detector leaves too little CPU for this one.
           go run . -d 3s -run chaos
+      - name: Show failures as annotations
+        if: failure()
+        run: |
+          grep -E -A3 -- '--- FAIL|_test.go:[0-9]+:|DATA RACE|^panic:|^ *FAIL |failures;' "$RUNNER_TEMP/output.log" | head -40 |
+            sed -e ':a' -e 'N' -e '$!ba' -e 's/%/%25/g' -e 's/\n/%0A/g' -e 's/^/::error::/'
 
   token-stores:
     runs-on: ubuntu-latest
