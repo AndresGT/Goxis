@@ -246,6 +246,13 @@ func (s *Server) runH2(ctx context.Context, conn *tls.Conn, shutdown <-chan stru
 		default:
 			return reset(st, 7)
 		}
+		// Each connection has its own workers, but handlers share the server limit.
+		select {
+		case s.slots <- struct{}{}:
+		default:
+			<-workers
+			return reset(st, 7)
+		}
 		processed = max(processed, st.id)
 		handlerCtx, stop := context.WithCancel(ctx)
 		st.cancel = stop
@@ -262,7 +269,7 @@ func (s *Server) runH2(ctx context.Context, conn *tls.Conn, shutdown <-chan stru
 		}
 		settings := peer
 		go func() {
-			defer func() { <-workers }()
+			defer func() { <-s.slots; <-workers }()
 			emit := func(writeCtx context.Context, out h2Output) error {
 				out.stream = st
 				select {
@@ -334,14 +341,25 @@ func (s *Server) runH2(ctx context.Context, conn *tls.Conn, shutdown <-chan stru
 		if draining && len(streams) == 0 {
 			return nil
 		}
+		// A connection with active streams is not idle. Their handler timeout and
+		// read deadlines bound it instead, and idle time restarts after the last.
 		deadline := idle
+		if len(streams) > 0 {
+			idle = time.Now().Add(s.config.IdleTimeout)
+			deadline = time.Time{}
+		}
+		limitRead := func(t time.Time) {
+			if deadline.IsZero() || t.Before(deadline) {
+				deadline = t
+			}
+		}
 		for _, st := range streams {
 			if !st.remoteEnded {
-				deadline = minTime(deadline, st.readDeadline)
+				limitRead(st.readDeadline)
 			}
 		}
 		if pending {
-			deadline = minTime(deadline, readLimit)
+			limitRead(readLimit)
 		}
 		if err := conn.SetReadDeadline(deadline); err != nil {
 			return err
