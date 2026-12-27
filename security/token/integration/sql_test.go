@@ -49,6 +49,19 @@ func TestSQLRotation(t *testing.T) {
 					}
 					_, e = db.Exec(schema)
 					must(t, e)
+					t.Run("expiration", func(t *testing.T) {
+						reset(t, db)
+						expired := record("expired")
+						expired.ExpiresAt = time.Now().Add(-time.Minute)
+						must(t, s.Store(expired))
+						must(t, s.Store(record("live")))
+						n, e := s.DeleteExpired()
+						must(t, e)
+						if n != 1 {
+							t.Fatalf("deleted %d records", n)
+						}
+						assertActive(t, other, 1)
+					})
 					t.Run("concurrent_reuse", func(t *testing.T) {
 						reset(t, db)
 						old := record("old")

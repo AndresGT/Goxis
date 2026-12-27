@@ -1,6 +1,6 @@
-# Integraciones SQL de refresh
+# Integraciones SQL y Redis de refresh
 
-Este módulo independiente importa los drivers PostgreSQL/MySQL solo para pruebas.
+Este módulo independiente importa los drivers PostgreSQL/MySQL y un cliente Redis solo para pruebas.
 El módulo principal de Goxis no incorpora esas dependencias. `go test ./...` desde
 la raíz no recorre módulos anidados: ejecuta este módulo explícitamente.
 
@@ -12,12 +12,16 @@ No configura ni modifica bases de producción.
 cd security/token/integration
 export GOXIS_TEST_POSTGRES_DSN='postgres://usuario:clave@127.0.0.1:5432/goxis_test?sslmode=disable'
 export GOXIS_TEST_MYSQL_DSN='usuario:clave@tcp(127.0.0.1:3306)/goxis_test'
+export GOXIS_TEST_REDIS_ADDR='127.0.0.1:6379'
 go test -race -v ./...
 go vet ./...
 go build ./...
 ```
 
-Sin una variable se omite ese backend; una omisión no equivale a validación.
+Sin una variable SQL se omite ese backend; una omisión no equivale a validación.
+Las pruebas de Redis siempre usan un servidor en memoria (miniredis) y, con
+`GOXIS_TEST_REDIS_ADDR`, también uno real. Usan claves propias y las eliminan.
+La CI ejecuta la suite contra PostgreSQL, MySQL y Redis reales.
 PostgreSQL debe permitir consultar `pg_stat_activity` para sus conexiones.
 MySQL requiere permisos para consultar `information_schema.innodb_trx`
 (normalmente PROCESS), crear tablas InnoDB y triggers de prueba. La coordinación

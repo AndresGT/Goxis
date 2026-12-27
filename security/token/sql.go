@@ -118,3 +118,13 @@ func (s *SQLStore) RevokeSession(id string) error {
 	_, err := s.db.Exec(fmt.Sprintf("UPDATE %s SET active=%s WHERE session_id=%s", s.table, s.q(1), s.q(2)), false, id)
 	return err
 }
+
+// DeleteExpired removes expired records and returns how many it deleted. Run it
+// periodically: expired tokens are rejected before their record is needed.
+func (s *SQLStore) DeleteExpired() (int64, error) {
+	res, err := s.db.Exec(fmt.Sprintf("DELETE FROM %s WHERE expires_at<=%s", s.table, s.q(1)), time.Now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

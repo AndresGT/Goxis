@@ -320,7 +320,7 @@ manager, err := token.New(token.Config{
 })
 ```
 
-El cliente Redis se importa/configura en la aplicación; Goxis no añade una dependencia Redis obligatoria. Las operaciones usan Lua para hacer atómica la rotación. El adaptador inicial mantiene registros en un hash Redis y la revocación recorre sus registros; planifica compactación/limpieza o segmentación conforme crezca el volumen. Configura persistencia AOF/RDB según tu objetivo de recuperación, política `noeviction`, TLS/red privada, autenticación y monitoreo. Si Redis no está disponible, las operaciones de emisión/renovación/revocación fallan; no continúan en memoria.
+El cliente Redis se importa/configura en la aplicación; Goxis no añade una dependencia Redis obligatoria. Las operaciones usan Lua para hacer atómica la rotación. Cada emisión y rotación elimina hasta 100 registros caducados, y la revocación usa un índice por familia, usuario y sesión. Las tres claves comparten slot en Redis Cluster. Los registros de versiones anteriores se indexan en la primera operación, que recorre todos los existentes una vez. Configura persistencia AOF/RDB según tu objetivo de recuperación, política `noeviction`, TLS/red privada, autenticación y monitoreo. Si Redis no está disponible, las operaciones de emisión/renovación/revocación fallan; no continúan en memoria.
 
 ### PostgreSQL o MySQL
 
@@ -332,6 +332,10 @@ if err != nil { return err }
 if _, err := db.Exec(store.SchemaSQL()); err != nil { return err }
 manager, err := token.New(token.Config{ /* claves, issuer, level */ Store: store })
 ```
+
+Los registros caducados permanecen hasta que la aplicación los borra. Llama a
+`store.DeleteExpired()` de forma periódica. Con muchos registros, añade índices
+en tus migraciones para `expires_at`, `family_id`, `user_id` y `session_id`.
 
 Administra cambios de esquema con tus migraciones habituales. Restringe el acceso de la cuenta SQL a esta tabla y usa TLS según el despliegue.
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -12,7 +13,7 @@ import (
 type RedisEvalFunc func(context.Context, string, []string, ...any) (any, error)
 type RedisStore struct {
 	eval RedisEvalFunc
-	key  string
+	keys []string
 }
 
 func NewRedisStore(eval RedisEvalFunc, prefix string) (*RedisStore, error) {
@@ -22,19 +23,79 @@ func NewRedisStore(eval RedisEvalFunc, prefix string) (*RedisStore, error) {
 	if prefix == "" {
 		prefix = "goxis:security:refresh"
 	}
-	return &RedisStore{eval: eval, key: prefix + ":records"}, nil
+	records := prefix + ":records"
+	// Redis Cluster requires the keys of a script in one slot. A key without a
+	// hash tag shares its slot with keys that use its whole name as the tag.
+	base := "{" + records + "}"
+	if _, rest, ok := strings.Cut(records, "{"); ok && strings.Index(rest, "}") > 0 {
+		base = records
+	}
+	return &RedisStore{eval: eval, keys: []string{records, base + ":expiry", base + ":index"}}, nil
 }
 
-const redisStoreScript = `local old=ARGV[1]; local raw=ARGV[2]; local r=cjson.decode(raw); local now=tonumber(ARGV[3]); local current=redis.call('HGET',KEYS[1],old); if current then return 0 end; redis.call('HSET',KEYS[1],r.token_id,raw); return 1`
-const redisRotateScript = `local old=ARGV[1]; local raw=ARGV[2]; local now=tonumber(ARGV[3]); local current=redis.call('HGET',KEYS[1],old); if not current then return 0 end; local e=cjson.decode(current); if e.consumed==true then local all=redis.call('HGETALL',KEYS[1]); for i=1,#all,2 do local x=cjson.decode(all[i+1]); if x.family_id==e.family_id then x.active=false; redis.call('HSET',KEYS[1],all[i],cjson.encode(x)); end end; return 2 end; if e.active~=true or tonumber(e.expires_at)<=now then return 0 end; local n=cjson.decode(raw); if n.family_id~=e.family_id or n.user_id~=e.user_id or n.session_id~=e.session_id then return 0 end; if redis.call('HEXISTS',KEYS[1],n.token_id)==1 then return 0 end; e.active=false; e.consumed=true; redis.call('HSET',KEYS[1],old,cjson.encode(e)); redis.call('HSET',KEYS[1],n.token_id,raw); return 1`
-const redisRevokeScript = `local field=ARGV[1]; local value=ARGV[2]; local all=redis.call('HGETALL',KEYS[1]); for i=1,#all,2 do local e=cjson.decode(all[i+1]); if value=='*' or e[field]==value then e.active=false; redis.call('HSET',KEYS[1],all[i],cjson.encode(e)); end end; return 1`
+// redisPrelude maintains three keys: a hash with every record, a sorted set
+// ordered by expiration and a sorted set that indexes family, user and session.
+// Index members carry the value length, so no identifier can match another.
+// Records written before the indexes existed are indexed on first use, which
+// also covers rolling upgrades where both versions write.
+const redisPrelude = `local rec,exp,idx=KEYS[1],KEYS[2],KEYS[3]
+local fields={'family_id','user_id','session_id'}
+local function prefix(f,v) return f..':'..#v..':'..v..':' end
+local function put(e) redis.call('HSET',rec,e.token_id,cjson.encode(e)) end
+local function index(e)
+  redis.call('ZADD',exp,string.format('%.0f',e.expires_at),e.token_id)
+  for _,f in ipairs(fields) do redis.call('ZADD',idx,'0',prefix(f,e[f])..e.token_id) end
+end
+if redis.call('HLEN',rec)~=redis.call('ZCARD',exp) then
+  redis.call('DEL',exp,idx)
+  local all=redis.call('HGETALL',rec)
+  for i=2,#all,2 do index(cjson.decode(all[i])) end
+end
+local function revoke(f,v)
+  local p=prefix(f,v)
+  for _,m in ipairs(redis.call('ZRANGEBYLEX',idx,'['..p,'('..p..'\255')) do
+    local raw=redis.call('HGET',rec,string.sub(m,#p+1))
+    if raw then local e=cjson.decode(raw); if e.active then e.active=false; put(e) end end
+  end
+end
+local function clean(now)
+  for _,id in ipairs(redis.call('ZRANGEBYSCORE',exp,'-inf',now,'LIMIT','0','100')) do
+    local raw=redis.call('HGET',rec,id)
+    if raw then
+      local e=cjson.decode(raw)
+      for _,f in ipairs(fields) do redis.call('ZREM',idx,prefix(f,e[f])..id) end
+      redis.call('HDEL',rec,id)
+    end
+    redis.call('ZREM',exp,id)
+  end
+end
+`
+
+const redisStoreScript = redisPrelude + `local n=cjson.decode(ARGV[1])
+if redis.call('HEXISTS',rec,n.token_id)==1 then return 0 end
+clean(ARGV[2]); put(n); index(n)
+return 1`
+
+const redisRotateScript = redisPrelude + `local current=redis.call('HGET',rec,ARGV[1])
+if not current then return 0 end
+local e,n=cjson.decode(current),cjson.decode(ARGV[2])
+if e.consumed then revoke('family_id',e.family_id); return 2 end
+if not e.active or e.expires_at<=tonumber(ARGV[3]) then return 0 end
+for _,f in ipairs(fields) do if n[f]~=e[f] then return 0 end end
+if redis.call('HEXISTS',rec,n.token_id)==1 then return 0 end
+e.active=false; e.consumed=true; put(e)
+clean(ARGV[3]); put(n); index(n)
+return 1`
+
+const redisRevokeScript = redisPrelude + `revoke(ARGV[1],ARGV[2])
+return 1`
 
 func (s *RedisStore) Store(r RefreshRecord) error {
 	if err := validRecord(r); err != nil {
 		return err
 	}
 	b, _ := json.Marshal(redisRecord(r, true, false))
-	v, err := s.eval(context.Background(), redisStoreScript, []string{s.key}, r.TokenID, string(b), time.Now().Unix())
+	v, err := s.eval(context.Background(), redisStoreScript, s.keys, string(b), time.Now().Unix())
 	if err != nil {
 		return err
 	}
@@ -48,7 +109,7 @@ func (s *RedisStore) Rotate(old string, n RefreshRecord) (RotationStatus, error)
 		return RotationRejected, err
 	}
 	b, _ := json.Marshal(redisRecord(n, true, false))
-	v, err := s.eval(context.Background(), redisRotateScript, []string{s.key}, old, string(b), time.Now().Unix())
+	v, err := s.eval(context.Background(), redisRotateScript, s.keys, old, string(b), time.Now().Unix())
 	if err != nil {
 		return RotationRejected, err
 	}
@@ -61,11 +122,11 @@ func (s *RedisStore) Rotate(old string, n RefreshRecord) (RotationStatus, error)
 	return RotationRejected, nil
 }
 func (s *RedisStore) RevokeUser(id string) error {
-	_, err := s.eval(context.Background(), redisRevokeScript, []string{s.key}, "user_id", id)
+	_, err := s.eval(context.Background(), redisRevokeScript, s.keys, "user_id", id)
 	return err
 }
 func (s *RedisStore) RevokeSession(id string) error {
-	_, err := s.eval(context.Background(), redisRevokeScript, []string{s.key}, "session_id", id)
+	_, err := s.eval(context.Background(), redisRevokeScript, s.keys, "session_id", id)
 	return err
 }
 func redisRecord(r RefreshRecord, active, consumed bool) map[string]any {
