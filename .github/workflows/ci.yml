@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then echo "$files"; exit 1; fi
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test -race ./...
+      - name: SQL integration module compiles
+        working-directory: security/token/integration
+        run: go vet ./...
+
+  # The HTTP/3 tests skip themselves when curl lacks HTTP/3, as on Ubuntu.
+  http3:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 15
+    env:
+      GOFLAGS: -buildvcs=false
+    steps:
+      - run: pacman -Syu --noconfirm curl gcc git
+      - name: curl must support HTTP/3
+        run: curl -V | grep -w HTTP3
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./engine ./app ./internal/...
