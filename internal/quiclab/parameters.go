@@ -10,7 +10,7 @@ import (
 
 var errParameters = errors.New("quiclab: invalid or unsupported transport parameters")
 
-func transportParameters(initial, original []byte) []byte {
+func transportParameters(initial, original []byte, connection, stream uint64) []byte {
 	data := append([]byte{0x0f, byte(len(initial))}, initial...)
 	if original != nil {
 		data = append(data, 0, byte(len(original)))
@@ -18,7 +18,7 @@ func transportParameters(initial, original []byte) []byte {
 	}
 	// disable_active_migration
 	data = append(data, 0x0c, 0)
-	for i, value := range []uint64{connectionWindow, streamWindow, streamWindow, streamWindow, streamCount, streamCount} {
+	for i, value := range []uint64{connection, stream, stream, stream, streamCount, streamCount} {
 		encoded, _ := quicvarint.Append(nil, value)
 		data = append(data, byte(4+i), byte(len(encoded)))
 		data = append(data, encoded...)

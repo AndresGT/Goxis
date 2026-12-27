@@ -64,7 +64,14 @@ func (c *udpHandshake) start(ctx context.Context) ([]CryptoData, error) {
 	if c.server {
 		original = c.originalID
 	}
-	params := transportParameters(c.localID, original)
+	connection, stream := uint64(connectionWindow), uint64(streamWindow)
+	if c.idle > 0 {
+		connection, stream = liveConnectionWindow, liveStreamWindow
+	}
+	params := transportParameters(c.localID, original, connection, stream)
+	if c.idle > 0 {
+		params = append(params, intsFrame(3, 2, liveDatagramSize)...)
+	}
 	if socket, ok := c.socket.(*labSessionSocket); ok && c.server && c.idle > 0 {
 		token := resetToken(&socket.registry.resetKey, c.localID)
 		params = append(append(params, 2, 16), token[:]...)
@@ -90,7 +97,11 @@ func RunUDPStreams(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort
 }
 
 func newStreamSession(plan StreamExchange, server bool) *streamSession {
-	return &streamSession{plan: plan, server: server, dynamic: true, localCredit: connectionWindow,
+	credit := uint64(connectionWindow)
+	if plan.live != nil {
+		credit = liveConnectionWindow
+	}
+	return &streamSession{plan: plan, server: server, dynamic: true, localCredit: credit,
 		localCounts: [2]uint64{streamCount, streamCount}, opened: make(map[uint64]bool), sent: make(map[uint64]bool),
 		incoming: make(map[uint64]*streamDirection), sendLimits: make(map[uint64]uint64), sendFinal: make(map[uint64]uint64),
 		resetSent: make(map[uint64]bool), retired: make(map[uint64]bool), outgoingDone: make(map[uint64]bool)}

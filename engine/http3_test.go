@@ -219,3 +219,99 @@ func TestHTTP3LargeResponse(t *testing.T) {
 		t.Fatalf("received %d of %d bytes, content equal=%v: %v", len(got), len(want), bytes.Equal(got, want), err)
 	}
 }
+
+// delayRelay forwards UDP between one client and server with a one-way delay.
+func delayRelay(t *testing.T, server net.Addr, delay time.Duration) string {
+	t.Helper()
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := net.DialUDP("udp4", nil, server.(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = front.Close(); _ = back.Close() })
+	client := make(chan *net.UDPAddr, 1)
+	forward := func(from *net.UDPConn, send func([]byte)) {
+		type packet struct {
+			data []byte
+			due  time.Time
+		}
+		queue := make(chan packet, 16384)
+		go func() {
+			for p := range queue {
+				time.Sleep(time.Until(p.due))
+				send(p.data)
+			}
+		}()
+		defer close(queue)
+		buf := make([]byte, 65535)
+		for {
+			n, peer, err := from.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if from == front {
+				select {
+				case client <- peer:
+				default:
+				}
+			}
+			queue <- packet{bytes.Clone(buf[:n]), time.Now().Add(delay)}
+		}
+	}
+	go forward(front, func(data []byte) { _, _ = back.Write(data) })
+	var peer *net.UDPAddr
+	go forward(back, func(data []byte) {
+		if peer == nil {
+			peer = <-client
+		}
+		_, _ = front.WriteToUDP(data, peer)
+	})
+	return front.LocalAddr().String()
+}
+
+func TestHTTP3UploadOverLatency(t *testing.T) {
+	version, err := exec.Command("curl", "-V").Output()
+	if err != nil || !strings.Contains(string(version), " HTTP3 ") {
+		t.Skip("curl with HTTP/3 required")
+	}
+	want := make([]byte, 5<<20)
+	if _, err := rand.Read(want); err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Config{MaxBodyBytes: len(want)}, func(c *Context) error {
+		if !bytes.Equal(c.Request.Body, want) {
+			return c.Text(400, "different body")
+		}
+		return c.Text(200, "ok")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	tlsConfig := h3TestTLS(t)
+	go func() { done <- server.ServeHTTP3(ctx, socket, tlsConfig) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	// A 16 KiB window would take over twelve seconds at this round trip.
+	command := exec.Command("curl", "--http3-only", "--noproxy", "*", "--insecure", "--silent", "--show-error",
+		"--max-time", "8", "--data-binary", "@-", "https://"+delayRelay(t, socket.LocalAddr(), 20*time.Millisecond)+"/")
+	command.Stdin = bytes.NewReader(want)
+	start := time.Now()
+	if out, err := command.CombinedOutput(); err != nil || string(out) != "ok" {
+		t.Fatalf("upload: %v %q", err, out)
+	}
+	t.Logf("5 MiB in %s", time.Since(start))
+}

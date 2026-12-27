@@ -332,8 +332,8 @@ plataformas el laboratorio continúa sin marcar ECN.
 La vista Rendimiento muestra los contadores de las sesiones de laboratorio
 ejecutadas en el mismo proceso del panel, además del RTT, la ventana y los
 bytes en vuelo de la última sesión que terminó. Ejecutar `go test` hace las
-mediciones en otro proceso. Quedan pendientes Retry, migración, actualización
-de claves.
+mediciones en otro proceso. Queda pendiente Retry. La actualización de claves
+está disponible en el [transporte de `app.RunTLS`](#quic-propio-en-appruntls).
 
 
 #### Streams 1-RTT de laboratorio
@@ -481,8 +481,8 @@ de amplificación por ruta, y cambia el destino al recibir el
 PATH_RESPONSE coincidente desde el puerto candidato. La prueba
 `TestUDPPortRebindingPreservesSession` cambia el puerto mediante un relé
 y comprueba que el segundo intercambio usa la misma sesión.
-La migración entre IP, la validación general de rutas y Stateless Reset
-siguen pendientes.
+La migración entre IP y la validación general de rutas siguen pendientes.
+Stateless Reset está disponible en el [transporte de `app.RunTLS`](#quic-propio-en-appruntls).
 
 `go test ./internal/quiclab -run 'TestConnectionID|TestRetiredCID' -v`
 comprueba el retiro con dos clientes en un puerto UDP y verifica que el
@@ -502,6 +502,10 @@ escritura por stream. Los deadlines desbloquean operaciones pendientes y la
 cancelación se traduce en STOP_SENDING o RESET_STREAM. Una vez completado el
 handshake, la conexión usa el timeout de inactividad. Al apagar, `app.RunTLS`
 concede hasta dos segundos para enviar GOAWAY y drenar.
+
+La ventana de recepción es de 256 KiB por stream y 512 KiB por conexión. Acota
+los datos sin leer que se guardan y la velocidad de subida, que no supera una
+ventana por cada ida y vuelta.
 
 El listener respeta `MaxConnections`. Los streams reutilizan crédito al
 terminar y el reensamblado descarta los bytes ya consumidos. El historial

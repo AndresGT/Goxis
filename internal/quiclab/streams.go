@@ -13,6 +13,10 @@ const (
 	streamCount        = 4
 	labStreamCount     = 16
 	labConnectionBytes = 256 << 10
+	// Live windows bound receive throughput to one window per round trip and
+	// the unread bytes kept for each stream and connection.
+	liveStreamWindow     = 256 << 10
+	liveConnectionWindow = 512 << 10
 )
 
 var errFlowControl = errors.New("quiclab: stream flow control limit exceeded")
@@ -101,6 +105,13 @@ func (f *flowLimits) set(id, n uint64) {
 	}
 }
 
+func (s *streamSession) receiveWindow() uint64 {
+	if s.plan.live != nil {
+		return liveStreamWindow
+	}
+	return streamWindow
+}
+
 func (s *streamSession) local(id uint64) bool { return (id&1 == 1) == s.server }
 
 type streamWrite struct {
@@ -186,11 +197,15 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 		}
 	}
 	if s.plan.Consume != nil {
+		chunk := uint64(4096)
+		if s.plan.live != nil {
+			chunk = 32 << 10
+		}
 		for id, d := range s.incoming {
 			if !s.incremental(id) || d.delivered || d.stopped {
 				continue
 			}
-			end := min(d.base+uint64(d.buffer.next), d.consumed+4096)
+			end := min(d.base+uint64(d.buffer.next), d.consumed+chunk)
 			fin := d.final != nil && end == *d.final
 			if end == d.consumed && !fin {
 				continue
@@ -204,7 +219,7 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 				return nil, errStreamState
 			}
 			d.consumed += uint64(n)
-			if s.plan.live != nil && d.consumed-d.base >= streamWindow/2 {
+			if s.plan.live != nil && d.consumed-d.base >= liveStreamWindow/2 {
 				d.discardPrefix()
 			}
 			frames = append(frames, s.consumeCredit(id, d, uint64(n))...)
@@ -282,7 +297,7 @@ func (s *streamSession) consumeCredit(id uint64, d *streamDirection, n uint64) [
 	}
 	frames := s.releaseCredit(n)
 	if d.final == nil {
-		limit := min(d.consumed+streamWindow, quicvarint.Max)
+		limit := min(d.consumed+s.receiveWindow(), quicvarint.Max)
 		if s.plan.live == nil {
 			limit = min(limit, maxCryptoBytes)
 		}
@@ -368,7 +383,11 @@ func (s *streamSession) direction(id uint64) (*streamDirection, error) {
 	}
 	d := s.incoming[id]
 	if d == nil {
-		d = &streamDirection{limit: streamWindow}
+		d = &streamDirection{limit: s.receiveWindow()}
+		if s.plan.live != nil {
+			// Unread data plus the consumed prefix kept between compactions.
+			d.buffer.limit = 2 * liveStreamWindow
+		}
 		s.incoming[id] = d
 	}
 	return d, nil

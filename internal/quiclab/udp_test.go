@@ -64,14 +64,14 @@ func TestCryptoReassembly(t *testing.T) {
 
 func TestTransportParameters(t *testing.T) {
 	initial, original := []byte("initial"), []byte("original")
-	valid := transportParameters(initial, original)
+	valid := transportParameters(initial, original, connectionWindow, streamWindow)
 	if err := validateTransportParameters(valid, initial, original); err != nil {
 		t.Fatal(err)
 	}
 	for _, data := range [][]byte{
 		nil, valid[:len(valid)-1], append(append([]byte(nil), valid...), 0x0c, 0),
-		append(append([]byte(nil), valid...), 3, 1, 1), transportParameters([]byte("wrong"), original),
-		transportParameters(initial, nil),
+		append(append([]byte(nil), valid...), 3, 1, 1), transportParameters([]byte("wrong"), original, connectionWindow, streamWindow),
+		transportParameters(initial, nil, connectionWindow, streamWindow),
 	} {
 		if err := validateTransportParameters(data, initial, original); !errors.Is(err, errParameters) {
 			t.Fatalf("%x: %v", data, err)

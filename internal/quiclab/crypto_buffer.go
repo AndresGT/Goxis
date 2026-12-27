@@ -12,10 +12,15 @@ type cryptoBuffer struct {
 	data    []byte
 	present []bool
 	next    int
+	limit   int // zero selects maxCryptoBytes
 }
 
 func (b *cryptoBuffer) add(offset uint64, data []byte) ([]byte, error) {
-	if offset > maxCryptoBytes || uint64(len(data)) > maxCryptoBytes-offset {
+	limit := uint64(maxCryptoBytes)
+	if b.limit > 0 {
+		limit = uint64(b.limit)
+	}
+	if offset > limit || uint64(len(data)) > limit-offset {
 		return nil, errCryptoBuffer
 	}
 	if len(data) == 0 {

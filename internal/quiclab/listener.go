@@ -13,6 +13,14 @@ import (
 	"time"
 )
 
+const (
+	labInbox = 32
+	// A full receive window can arrive in one burst. Bounding the datagram size
+	// keeps the larger queue from holding more memory.
+	liveInbox        = 512
+	liveDatagramSize = 2048
+)
+
 type labDatagram struct {
 	data, control []byte
 	from          netip.AddrPort
@@ -149,7 +157,7 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 		if err != nil {
 			return err
 		}
-		if idle == 0 && !loopback(peer) {
+		if idle == 0 && !loopback(peer) || idle > 0 && n > liveDatagramSize {
 			continue
 		}
 		packet, parseErr := ParsePacket(data[:n], 8)
@@ -203,7 +211,11 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 			if bytes.Equal(local, packet.DCID) {
 				continue
 			}
-			session = &labSessionSocket{UDPConn: socket, ctx: ctx, peer: peer, inbox: make(chan labDatagram, 32), registry: registry}
+			inbox := labInbox
+			if idle > 0 {
+				inbox = liveInbox
+			}
+			session = &labSessionSocket{UDPConn: socket, ctx: ctx, peer: peer, inbox: make(chan labDatagram, inbox), registry: registry}
 			if !session.routeCID(local, true) {
 				continue
 			}
