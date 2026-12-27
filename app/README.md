@@ -112,19 +112,20 @@ Estos límites se aplican a todas las rutas. Los cuerpos se guardan en memoria:
 calcula `MaxBodyBytes` junto con la concurrencia. Cada stream SSE ocupa un
 handler mientras está abierto.
 
-Para controlar el apagado ordenado, crea el servidor con `NewNativeServer`, inicia `Serve` en una goroutine y llama `Shutdown(ctx)` cuando recibas la señal de cierre:
+Usa `RunContext` para cerrar sin cortar solicitudes. Al cancelar el contexto deja
+de aceptar conexiones y espera hasta diez segundos a las solicitudes activas:
 
 ```go
-server, err := app.NewNativeServer()
-if err != nil { return err }
-listener, err := net.Listen("tcp", ":8080")
-if err != nil { return err }
-go func() { _ = server.Serve(listener) }()
-// al cerrar:
-ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-defer cancel()
-return server.Shutdown(ctx)
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+defer app.Close()
+return app.RunContext(ctx, ":8080")
 ```
+
+`RunTLS` recibe el mismo tipo de contexto. `Run` no gestiona señales. Los
+handlers largos, como SSE, deben terminar al cerrarse
+`ctx.Request.ShutdownStarted()`. Para otro plazo, usa `NewNativeServer` y llama
+a `Serve` y `Shutdown(ctx)`.
 
 Goxis imprime al registrar rutas y escribe un access log estilo Gin con fecha, status, duración, IP, método y URI. Oculta automáticamente valores de parámetros comunes de credenciales (`token`, `access_token`, `password`, `api_key`, entre otros); evita de todos modos incluir secretos en URLs. El color del status depende de su clase HTTP y el formato JSON del logger sigue produciendo JSON estructurado.
 

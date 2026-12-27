@@ -2,6 +2,7 @@ package goxis
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -89,8 +90,20 @@ func WithHTTPServerConfig(config HTTPServerConfig) Option {
 	}
 }
 
-// Run starts the application's HTTP server at addr.
+// shutdownGrace bounds how long Run variants wait for active requests.
+const shutdownGrace = 10 * time.Second
+
+// Run starts the application's HTTP server at addr. Use RunContext to stop it
+// without interrupting active requests.
 func (app *App) Run(addr string) error {
+	return app.RunContext(context.Background(), addr)
+}
+
+// RunContext serves HTTP/1.1 at addr until ctx is canceled. It then stops
+// accepting connections and gives active requests ten seconds to finish. It
+// returns nil after a clean shutdown. Call Close afterwards to release the
+// application's own resources.
+func (app *App) RunContext(ctx context.Context, addr string) error {
 	server, err := app.NewNativeServer()
 	if err != nil {
 		return err
@@ -101,7 +114,19 @@ func (app *App) Run(addr string) error {
 	}
 	defer server.Close()
 	goxislog.Info(fmt.Sprintf("Goxis HTTP/1.1 escuchando en %s | rutas registradas: %d", listener.Addr(), app.RouteCount()))
-	if err = server.Serve(listener); errors.Is(err, engine.ErrServerClosed) {
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err = <-served:
+	case <-ctx.Done():
+		grace, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		defer cancel()
+		if err = server.Shutdown(grace); err != nil {
+			return fmt.Errorf("goxis: shutdown: %w", err)
+		}
+		err = <-served
+	}
+	if errors.Is(err, engine.ErrServerClosed) {
 		return nil
 	}
 	return err

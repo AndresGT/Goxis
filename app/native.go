@@ -108,7 +108,7 @@ func (app *App) RunTLS(ctx context.Context, addr string, config *tls.Config) err
 		udpDone = nil
 	}
 	stop()
-	grace, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	grace, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	if shutdownErr := server.Shutdown(grace); shutdownErr != nil {
 		_ = server.Close()
