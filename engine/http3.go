@@ -121,9 +121,28 @@ func (s *Server) serveH3Conn(ctx context.Context, conn h3Connection) {
 			cutoff = max(cutoff, stream.StreamID()+4)
 			go func() { defer func() { <-s.slots }(); s.serveH3Stream(ctx, conn, stream, compression) }()
 		default:
-			rejectH3Stream(stream)
+			cutoff = max(cutoff, stream.StreamID()+4)
+			s.overloadedH3Stream(stream)
 		}
 	}
+}
+
+// overloadedH3Stream answers 503 like HTTP/1.1. Some clients abandon the whole
+// connection after H3_REQUEST_REJECTED and open another one, which makes an
+// overload worse. The response has no body because the method was not read, and
+// it fits in the stream buffer, so this does not block the accept loop.
+func (s *Server) overloadedH3Stream(stream h3Stream) {
+	section := []byte{0, 0}
+	for _, field := range []qpack.HeaderField{{Name: ":status", Value: "503"}, {Name: "content-length", Value: "0"}, {Name: "retry-after", Value: "1"}} {
+		section = qpack.Append(section, field)
+	}
+	_ = stream.SetWriteDeadline(time.Now().Add(s.config.WriteTimeout))
+	if writeH3Frame(stream, 1, section) != nil {
+		rejectH3Stream(stream)
+		return
+	}
+	_ = stream.Close()
+	stream.CancelRead(0x100) // H3_NO_ERROR
 }
 
 func rejectH3Stream(stream h3Stream) {

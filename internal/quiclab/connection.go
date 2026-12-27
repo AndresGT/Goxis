@@ -20,7 +20,7 @@ func ServeConnections(ctx context.Context, socket *net.UDPConn, config *tls.Conf
 	return serveUDPStreams(ctx, socket, config, shutdown, limit, func(ctx context.Context, _ *Handshake) StreamExchange {
 		ctx, cancel := context.WithCancel(ctx)
 		c := &Connection{ctx: ctx, cancel: cancel, accept: accept, streams: make(map[uint64]*Stream),
-			bidi: make(chan *Stream, streamCount), uni: make(chan *Stream, streamCount), changed: make(chan struct{})}
+			bidi: make(chan *Stream, streamCount), uni: make(chan *Stream, streamCount), changed: make(chan struct{}), wake: make(chan struct{}, 1)}
 		return StreamExchange{live: c, Consume: c.consume, Reset: c.peerReset}
 	}, nil, idle)
 }
@@ -37,6 +37,7 @@ type Connection struct {
 	bidi, uni          chan *Stream
 	nextUni, uniCredit uint64
 	changed            chan struct{}
+	wake               chan struct{}
 	blocked, closing   bool
 	code               uint64
 	reason             string
@@ -67,6 +68,7 @@ func (c *Connection) requestClose(code uint64, reason string) {
 	defer c.mu.Unlock()
 	if !c.closing {
 		c.code, c.reason, c.closing = code, reason[:min(len(reason), 256)], true
+		wakeSession(c.wake)
 	}
 }
 
@@ -127,7 +129,7 @@ func (c *Connection) OpenUniStream(ctx context.Context) (*Stream, error) {
 
 func (c *Connection) newStream(id uint64) *Stream {
 	ctx, cancel := context.WithCancel(c.ctx)
-	s := &Stream{id: id, ctx: ctx, cancel: cancel, changed: make(chan struct{})}
+	s := &Stream{id: id, ctx: ctx, cancel: cancel, wake: c.wake, changed: make(chan struct{})}
 	c.streams[id] = s
 	return s
 }
@@ -178,6 +180,10 @@ func (c *Connection) peerReset(id, code uint64) {
 }
 
 func (c *Connection) peerStop(id, code uint64) {
+	if id&1 == 0 { // Opened by the client, possibly by this very frame.
+		c.incoming(id).cancelWrite(code, false)
+		return
+	}
 	c.mu.Lock()
 	s := c.streams[id]
 	c.mu.Unlock()
@@ -230,5 +236,9 @@ func (c *Connection) poll(session *streamSession) [][]byte {
 func (c *Connection) forget(id uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.streams, id)
+	if s := c.streams[id]; s != nil {
+		// The connection context keeps every child until it is canceled.
+		s.cancel()
+		delete(c.streams, id)
+	}
 }

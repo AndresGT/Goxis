@@ -121,7 +121,7 @@ La IP se obtiene de `RemoteAddr`; Goxis no confía en `X-Forwarded-For` sin conf
 | `HandlerTimeout` | 30 s | Cancela el contexto del handler. También limita SSE y, en HTTP/2, el envío del cuerpo. |
 | `MaxBodyBytes` | 1 MiB | Cuerpo de cada solicitud. |
 | `MaxResponseBytes` | 8 MiB | Total de cada respuesta, incluido el streaming. |
-| `MaxConcurrentRequests` | 64 | Handlers simultáneos. En HTTP/2 hay además un máximo de 16 por conexión. |
+| `MaxConcurrentRequests` | 64 | Handlers simultáneos. En HTTP/2 hay además un máximo de 16 por conexión y en HTTP/3, de 4. Al superarlo, HTTP/1.1 y HTTP/3 responden 503 y HTTP/2 rechaza el stream con `REFUSED_STREAM`, que el cliente puede reintentar. |
 | `MaxConnections` | 256 | Conexiones abiertas. TCP y QUIC se cuentan por separado. |
 
 Parte de los valores predeterminados y cambia solo lo necesario:

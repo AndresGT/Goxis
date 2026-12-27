@@ -315,3 +315,45 @@ func TestHTTP3UploadOverLatency(t *testing.T) {
 	}
 	t.Logf("5 MiB in %s", time.Since(start))
 }
+
+func TestHTTP3OverloadKeepsConnection(t *testing.T) {
+	version, err := exec.Command("curl", "-V").Output()
+	if err != nil || !strings.Contains(string(version), " HTTP3 ") {
+		t.Skip("curl with HTTP/3 required")
+	}
+	server, err := New(Config{MaxConcurrentRequests: 1}, func(c *Context) error { return c.Text(200, "ok") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	tlsConfig := h3TestTLS(t)
+	go func() { done <- server.ServeHTTP3(ctx, socket, tlsConfig) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	server.slots <- struct{}{} // The server is busy.
+	args := []string{"--http3-only", "--noproxy", "*", "--insecure", "--silent", "--show-error", "--max-time", "5",
+		"--write-out", "%{http_code} %{num_connects}\n"}
+	// More requests than concurrent streams: each one has to return its credit.
+	for range 12 {
+		args = append(args, "https://"+socket.LocalAddr().String()+"/")
+	}
+	out, err := exec.Command("curl", args...).CombinedOutput()
+	if want := "503 1\n" + strings.Repeat("503 0\n", 11); err != nil || string(out) != want {
+		t.Fatalf("overloaded: %v %q", err, out)
+	}
+	<-server.slots
+	out, err = exec.Command("curl", args[:11]...).CombinedOutput()
+	if err != nil || string(out) != "ok200 1\n" {
+		t.Fatalf("after overload: %v %q", err, out)
+	}
+}

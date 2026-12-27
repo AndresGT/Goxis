@@ -94,7 +94,7 @@ func TestLiveStreamReassemblySlidesBeyondLabLimit(t *testing.T) {
 }
 
 func TestLiveStreamCreditRecyclesCompletedStreams(t *testing.T) {
-	c := &Connection{streams: make(map[uint64]*Stream)}
+	c := &Connection{ctx: context.Background(), streams: make(map[uint64]*Stream)}
 	s := newStreamSession(StreamExchange{live: c}, true)
 	for i := uint64(0); i < 128; i++ {
 		id := 4 * i
@@ -104,7 +104,8 @@ func TestLiveStreamCreditRecyclesCompletedStreams(t *testing.T) {
 		}
 		d.delivered = true
 		s.outgoingDone[id] = true
-		if len(s.retire(id)) != 1 || !s.streamClosed(id) {
+		stream := c.newStream(id)
+		if len(s.retire(id)) != 1 || !s.streamClosed(id) || stream.Context().Err() == nil {
 			t.Fatalf("stream %d did not return credit", id)
 		}
 	}
@@ -141,5 +142,127 @@ func TestLiveStreamRespondsWithoutPeerStreamCredit(t *testing.T) {
 	frames, err = s.pollApplication()
 	if err != nil || len(frames) != 1 || !bytes.Equal(frames[0], want) {
 		t.Fatalf("after stream credit: %x, %v; want %x", frames, err, want)
+	}
+}
+
+// A peer that already sent its FIN ignores STOP_SENDING, so the stream has to
+// finish here. Otherwise a few rejected requests exhaust the stream credit.
+func TestLiveStreamCancelReturnsCredit(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := &Connection{ctx: ctx, streams: make(map[uint64]*Stream), bidi: make(chan *Stream, 1), changed: make(chan struct{})}
+		s := newStreamSession(StreamExchange{live: c, Consume: c.consume, Reset: c.peerReset}, true)
+		deliver := func(frame []byte) {
+			t.Helper()
+			r := bytes.NewReader(frame[1:])
+			if _, _, err := s.receive(frame, uint64(frame[0]), r); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.pollApplication(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := uint64(0); i < 32; i++ {
+			id := 4 * i
+			first, last := append(intsFrame(0x0e, id, 0, 5), "hello"...), append(intsFrame(0x0f, id, 5, 5), "world"...)
+			deliver(first)
+			if !late {
+				deliver(last)
+			}
+			stream, err := c.AcceptStream(ctx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream.CancelRead(0x10b)
+			stream.CancelWrite(0x10b)
+			if _, err := s.pollApplication(); err != nil {
+				t.Fatal(err)
+			}
+			if late {
+				deliver(last)
+			}
+			d := s.incoming[id]
+			if d == nil || !d.delivered {
+				t.Fatalf("late=%v: stream %d never finished", late, id)
+			}
+			s.outgoingDone[id] = true // The peer acknowledged the reset.
+			s.retire(id)
+		}
+		if len(s.incoming) != 0 || len(c.streams) != 0 || s.localCounts[0] != 32+streamCount || s.localCredit != liveConnectionWindow+320 {
+			t.Fatalf("late=%v: %d streams, count %d, credit %d", late, len(s.incoming), s.localCounts[0], s.localCredit)
+		}
+	}
+}
+
+func TestLiveIdleTimeoutUsesTheSmallerLimit(t *testing.T) {
+	for _, tc := range []struct {
+		peer uint64
+		want time.Duration
+	}{{0, time.Minute}, {30_000, 30 * time.Second}, {90_000, time.Minute}, {1 << 61, time.Minute}} {
+		c := udpHandshake{idle: time.Minute, streams: &streamSession{}}
+		c.streams.peer.set(1, tc.peer)
+		if got := c.idleTimeout(); got != tc.want {
+			t.Errorf("peer %d ms: %v, want %v", tc.peer, got, tc.want)
+		}
+	}
+}
+
+func TestLiveStreamActivityWakesSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wake := make(chan struct{}, 1)
+	c := &Connection{ctx: ctx, wake: wake, streams: map[uint64]*Stream{}}
+	s := c.newStream(0)
+	s.readData = []byte("x")
+	socket := &labSessionSocket{ctx: ctx, wake: wake}
+	for name, activity := range map[string]func(){
+		"read":  func() { _, _ = s.Read(make([]byte, 1)) },
+		"write": func() { _, _ = c.newStream(12).Write([]byte("x")) },
+		"close": func() { _ = s.Close() },
+		"stop":  func() { c.newStream(4).CancelRead(1) },
+		"reset": func() { c.newStream(8).CancelWrite(1) },
+		"end":   func() { c.requestClose(1, "") },
+	} {
+		_ = socket.SetReadDeadline(time.Now().Add(5 * time.Second))
+		activity()
+		if _, _, _, _, err := socket.ReadMsgUDPAddrPort(nil, nil); !errors.Is(err, errWoken) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	_ = socket.SetReadDeadline(time.Now().Add(time.Millisecond))
+	if _, _, _, _, err := socket.ReadMsgUDPAddrPort(nil, nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("idle: %v", err)
+	}
+}
+
+// RFC 9000 only forbids STOP_SENDING before a stream this endpoint would open.
+func TestLiveStopSendingBeforeStreamData(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Connection{ctx: ctx, streams: make(map[uint64]*Stream), bidi: make(chan *Stream, 1), changed: make(chan struct{})}
+	s := newStreamSession(StreamExchange{live: c, Consume: c.consume, Reset: c.peerReset}, true)
+	control := func(frame []byte) ([][]byte, error) {
+		return s.control(uint64(frame[0]), bytes.NewReader(frame[1:]))
+	}
+	frames, err := control(intsFrame(5, 0, 0x10c))
+	if err != nil || len(frames) != 1 || !bytes.Equal(frames[0], intsFrame(4, 0, 0x10c, 0)) {
+		t.Fatalf("early STOP_SENDING: %x, %v", frames, err)
+	}
+	stream, err := c.AcceptStream(ctx, false)
+	if err != nil || stream.Context().Err() == nil {
+		t.Fatalf("stream is not canceled: %v", err)
+	}
+	if _, err := control(intsFrame(4, 0, 0x10c, 0)); err != nil {
+		t.Fatal(err)
+	}
+	s.outgoingDone[0] = true // The peer acknowledged the reset.
+	if s.retire(0); len(s.incoming) != 0 || s.localCounts[0] != streamCount+1 {
+		t.Fatalf("stream did not return its credit: %v", s.localCounts)
+	}
+	for _, id := range []uint64{1, 2, 4 * (streamCount + 1)} { // Ours, one-way and over the limit.
+		if _, err := control(intsFrame(5, id, 0)); err == nil {
+			t.Errorf("accepted STOP_SENDING for stream %d", id)
+		}
 	}
 }

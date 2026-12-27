@@ -13,6 +13,7 @@ type Stream struct {
 	id     uint64
 	ctx    context.Context
 	cancel context.CancelFunc
+	wake   chan<- struct{}
 
 	mu                          sync.Mutex
 	changed                     chan struct{}
@@ -30,6 +31,15 @@ func (s *Stream) Context() context.Context { return s.ctx }
 func (s *Stream) notify() {
 	close(s.changed)
 	s.changed = make(chan struct{})
+}
+
+// wakeSession makes the connection loop attend this stream. The channel holds
+// one signal, which covers every change made before the loop runs.
+func wakeSession(wake chan<- struct{}) {
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Stream) SetReadDeadline(t time.Time) error {
@@ -84,6 +94,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			s.readData = s.readData[n:]
 			s.readConsumed += n
 			s.mu.Unlock()
+			wakeSession(s.wake)
 			return n, nil
 		}
 		if s.fin {
@@ -122,6 +133,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		p = p[n:]
 		changed, deadline := s.changed, s.writeDeadline
 		s.mu.Unlock()
+		wakeSession(s.wake)
 		if len(p) > 0 {
 			if err := waitStream(s.ctx, changed, deadline); err != nil {
 				return written, err
@@ -148,6 +160,7 @@ func (s *Stream) Close() error {
 	defer s.mu.Unlock()
 	s.closed = true
 	s.notify()
+	wakeSession(s.wake)
 	return s.writeErr
 }
 
@@ -163,6 +176,7 @@ func (s *Stream) cancelRead(code uint64, local bool) {
 	s.readData = nil
 	if local {
 		s.stop = &code
+		wakeSession(s.wake)
 	}
 	s.notify()
 }
@@ -179,6 +193,7 @@ func (s *Stream) cancelWrite(code uint64, local bool) {
 	s.writeData = nil
 	if local {
 		s.reset = &code
+		wakeSession(s.wake)
 	}
 	s.cancel()
 	s.notify()

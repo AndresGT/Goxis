@@ -19,6 +19,9 @@ const (
 	// keeps the larger queue from holding more memory.
 	liveInbox        = 512
 	liveDatagramSize = 2048
+	// Every connection shares one socket, whose default buffer only holds a few
+	// hundred packets. The system may grant less than requested.
+	liveSocketBuffer = 4 << 20
 )
 
 type labDatagram struct {
@@ -30,10 +33,14 @@ type labSessionSocket struct {
 	ctx         context.Context
 	peer        netip.AddrPort
 	inbox       chan labDatagram
+	wake        <-chan struct{}
 	deadline    time.Time
 	registry    *labRegistry
 	resetRoutes []resetRoute
 }
+
+// errWoken interrupts a read because the application needs the connection loop.
+var errWoken = errors.New("quiclab: application activity")
 
 func (s *labSessionSocket) SetReadDeadline(t time.Time) error { s.deadline = t; return nil }
 
@@ -51,6 +58,8 @@ func (s *labSessionSocket) ReadMsgUDPAddrPort(data, control []byte) (int, int, i
 		return 0, 0, 0, s.peer, s.ctx.Err()
 	case <-timer.C:
 		return 0, 0, 0, s.peer, os.ErrDeadlineExceeded
+	case <-s.wake:
+		return 0, 0, 0, s.peer, errWoken
 	case d := <-s.inbox:
 		return copy(data, d.data), copy(control, d.control), 0, d.from, nil
 	}
@@ -111,6 +120,7 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 	ecn := enableECN(socket)
 	registry := &labRegistry{routes: make(map[labRoute]*labSessionSocket), short: make(map[string]*labSessionSocket)}
 	if idle > 0 {
+		_ = socket.SetReadBuffer(liveSocketBuffer)
 		registry.resets = make(map[resetRoute]*labSessionSocket)
 		if _, err := rand.Read(registry.resetKey[:]); err != nil {
 			return err
@@ -232,6 +242,7 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 				plan := exchange(sessionCtx, h)
 				if plan.live != nil {
 					c.idle = idle
+					session.wake = plan.live.wake
 					defer plan.live.cancel()
 				}
 				err := validateExchange(plan)

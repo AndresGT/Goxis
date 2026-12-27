@@ -71,6 +71,8 @@ func (c *udpHandshake) start(ctx context.Context) ([]CryptoData, error) {
 	params := transportParameters(c.localID, original, connection, stream)
 	if c.idle > 0 {
 		params = append(params, intsFrame(3, 2, liveDatagramSize)...)
+		value, _ := quicvarint.Append(nil, uint64(max(1, c.idle.Milliseconds())))
+		params = append(append(params, 1, byte(len(value))), value...)
 	}
 	if socket, ok := c.socket.(*labSessionSocket); ok && c.server && c.idle > 0 {
 		token := resetToken(&socket.registry.resetKey, c.localID)
@@ -216,9 +218,13 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 				return err
 			}
 			nextAppPoll = now.Add(time.Millisecond)
-			if streams.plan.live != nil && len(frames) > 0 {
-				// Keep moving data while the application and the window allow it.
-				nextAppPoll = now
+			if streams.plan.live != nil {
+				// Streams wake the loop, so an idle connection does not poll.
+				nextAppPoll = now.Add(liveIdlePoll)
+				if len(frames) > 0 {
+					// Keep moving data while the application and the window allow it.
+					nextAppPoll = now
+				}
 			}
 		}
 		if c.idle > 0 && streams.started {
@@ -274,6 +280,10 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, errWoken) {
+				nextAppPoll = time.Now()
+				continue
 			}
 			var timeout net.Error
 			if errors.As(err, &timeout) && timeout.Timeout() {
@@ -344,7 +354,7 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 			return errStatelessReset
 		}
 		if c.idle > 0 && streams.started && c.expected != previous {
-			deadline = time.Now().Add(c.idle)
+			deadline = time.Now().Add(c.idleTimeout())
 			// An ACK can open the window and new data can unblock a reader.
 			nextAppPoll = time.Now()
 		}
@@ -352,6 +362,19 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 			return err
 		}
 	}
+}
+
+// liveIdlePoll is a safety net; activity wakes the loop without waiting for it.
+const liveIdlePoll = 250 * time.Millisecond
+
+// idleTimeout is the smaller of both endpoints' limits, as RFC 9000 requires,
+// but never so short that a lost packet cannot be repeated.
+func (c *udpHandshake) idleTimeout() time.Duration {
+	idle := c.idle
+	if peer := c.streams.peer.idle; peer > 0 && peer < uint64(idle.Milliseconds()) {
+		idle = time.Duration(peer) * time.Millisecond
+	}
+	return max(idle, 3*c.rtt.pto(0))
 }
 
 func (c *udpHandshake) receive(datagram []byte, mark byte) error {

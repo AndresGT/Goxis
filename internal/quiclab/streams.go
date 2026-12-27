@@ -86,10 +86,13 @@ type streamSession struct {
 
 type flowLimits struct {
 	connection, bidiLocal, bidiRemote, uni, bidiCount, uniCount uint64
+	idle                                                        uint64 // milliseconds
 }
 
 func (f *flowLimits) set(id, n uint64) {
 	switch id {
+	case 1:
+		f.idle = n
 	case 4:
 		f.connection = n
 	case 5:
@@ -202,7 +205,11 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 			chunk = 32 << 10
 		}
 		for id, d := range s.incoming {
-			if !s.incremental(id) || d.delivered || d.stopped {
+			if !s.incremental(id) || d.delivered {
+				continue
+			}
+			if d.stopped {
+				frames = append(frames, s.discard(id, d)...)
 				continue
 			}
 			end := min(d.base+uint64(d.buffer.next), d.consumed+chunk)
@@ -280,6 +287,20 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 	clear(s.writes[len(keep):])
 	s.writes = keep
 	return frames, nil
+}
+
+// discard finishes a stopped stream once its final size is known. A peer that
+// had already sent everything does not answer STOP_SENDING with a reset.
+func (s *streamSession) discard(id uint64, d *streamDirection) [][]byte {
+	if s.plan.live == nil || d.final == nil {
+		return nil
+	}
+	d.delivered = true
+	s.delivered++
+	d.buffer = cryptoBuffer{}
+	unread := *d.final - d.consumed
+	d.consumed = *d.final
+	return append(s.releaseCredit(unread), s.retire(id)...)
 }
 
 func (s *streamSession) writesDrained() bool {
