@@ -35,10 +35,14 @@ type memoryEntry struct {
 	consumed bool
 }
 
+// memoryStoreSweep is the smallest store size that triggers expiration cleanup.
+const memoryStoreSweep = 1024
+
 // MemoryStore is intended for local development and single-process use only.
 type MemoryStore struct {
 	mu      sync.Mutex
 	entries map[string]memoryEntry
+	sweepAt int
 }
 
 func NewMemoryStore() *MemoryStore { return &MemoryStore{entries: make(map[string]memoryEntry)} }
@@ -51,8 +55,24 @@ func (s *MemoryStore) Store(r RefreshRecord) error {
 	if _, ok := s.entries[r.TokenID]; ok {
 		return errors.New("token: duplicate refresh identifier")
 	}
+	s.sweep()
 	s.entries[r.TokenID] = memoryEntry{record: r, active: true}
 	return nil
+}
+
+// sweep drops expired records once the store doubles. Expired tokens fail
+// validation before reaching the store, so reuse detection does not need them.
+func (s *MemoryStore) sweep() {
+	if len(s.entries) < max(s.sweepAt, memoryStoreSweep) {
+		return
+	}
+	now := time.Now()
+	for id, e := range s.entries {
+		if !now.Before(e.record.ExpiresAt) {
+			delete(s.entries, id)
+		}
+	}
+	s.sweepAt = 2 * len(s.entries)
 }
 func (s *MemoryStore) Rotate(old string, n RefreshRecord) (RotationStatus, error) {
 	if err := validRecord(n); err != nil {
@@ -79,6 +99,7 @@ func (s *MemoryStore) Rotate(old string, n RefreshRecord) (RotationStatus, error
 	e.active = false
 	e.consumed = true
 	s.entries[old] = e
+	s.sweep()
 	s.entries[n.TokenID] = memoryEntry{record: n, active: true}
 	return RotationSucceeded, nil
 }

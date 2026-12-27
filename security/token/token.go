@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -128,6 +129,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.EncryptionKeyID == "" || len(cfg.EncryptionKeys[cfg.EncryptionKeyID]) != 32 {
 		return nil, errors.New("token: active encryption key ID is missing or invalid")
 	}
+	// Detach key maps so later caller changes cannot alter or race the manager.
+	cfg.VerificationKeys = maps.Clone(cfg.VerificationKeys)
+	cfg.EncryptionKeys = maps.Clone(cfg.EncryptionKeys)
 	if len(cfg.SigningKey) > 0 {
 		if cfg.VerificationKeys == nil {
 			cfg.VerificationKeys = map[string]ed25519.PublicKey{}
@@ -227,7 +231,7 @@ func (m *Manager) Validate(raw string, expected TokenType) (Claims, error) {
 		return zero, ErrInvalidToken
 	}
 	parts := strings.Split(raw, ".")
-	if len(parts) != 5 {
+	if len(parts) != 5 || parts[1] != "" {
 		return zero, ErrInvalidToken
 	}
 	protected, err := decode(parts[0])
