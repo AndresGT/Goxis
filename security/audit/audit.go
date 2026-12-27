@@ -16,6 +16,9 @@ import (
 
 var ErrClosed = errors.New("auditor is closed")
 
+// ErrDuplicateEvent means an event with the same ID is already recorded.
+var ErrDuplicateEvent = errors.New("audit event already recorded")
+
 type Event struct {
 	ID                 string         `json:"id"`
 	Timestamp          time.Time      `json:"timestamp"`

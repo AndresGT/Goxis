@@ -49,6 +49,11 @@ events, err := auditor.Query(ctx, audit.QueryFilter{
 })
 ```
 
+El almacenamiento en memoria no reemplaza eventos: un ID ya registrado devuelve
+`audit.ErrDuplicateEvent`. Crea un `Event` nuevo en cada llamada, porque `Record`
+completa su ID. En CSV, los valores que una hoja de cálculo interpretaría como
+fórmula llevan un apóstrofo delante.
+
 Usa `GetByID`, `Count`, `DeleteOlderThan` y `Export` para consultas, limpieza y extracción. Los formatos exportables son `audit.ExportFormatJSON`, `audit.ExportFormatNDJSON` y `audit.ExportFormatCSV`:
 
 ```go
