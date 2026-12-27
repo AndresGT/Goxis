@@ -130,3 +130,37 @@ func TestECNFeedbackAndFallback(t *testing.T) {
 		t.Fatal("bleached ECN was not disabled")
 	}
 }
+
+func TestFlightLimitFollowsBoundedWindow(t *testing.T) {
+	c := congestion{window: initialWindow}
+	if c.flightLimit() != minimumFlight {
+		t.Fatalf("initial flight limit = %d", c.flightLimit())
+	}
+	for range 2048 {
+		c.sent(labMaxDatagramSize)
+		c.acknowledged(labMaxDatagramSize, time.Unix(10, 0))
+	}
+	if c.window != maximumWindow || c.flightLimit()*900 < c.window {
+		t.Fatalf("window = %d, flight limit = %d", c.window, c.flightLimit())
+	}
+}
+
+func TestLateACKBelowLossFloor(t *testing.T) {
+	now := time.Unix(10, 0)
+	flight := &cryptoFlight{frame: []byte{1}, latest: 1, transmitted: true}
+	r := packetRecovery{largestAck: 9, pending: []*cryptoFlight{flight}, sent: map[uint64]sentCryptoPacket{
+		0: {flight: &cryptoFlight{}, at: now, acked: true},
+		1: {flight: flight, at: now, size: 900},
+		9: {flight: &cryptoFlight{}, at: now, acked: true},
+	}}
+	c := congestion{window: initialWindow, inFlight: 900}
+	if !r.detectLoss(now, time.Second, &c) || r.detectLoss(now, time.Second, &c) {
+		t.Fatal("packet must be declared lost exactly once")
+	}
+	if r.lossFloor != 9 || r.ackFloor != 1 {
+		t.Fatalf("floors = %d, %d", r.lossFloor, r.ackFloor)
+	}
+	if !r.acknowledge([]ackRange{{0, 9}}, now, &rttEstimate{}, &c) || len(r.pending) != 0 || c.inFlight != 0 {
+		t.Fatal("late ACK did not retire the lost packet")
+	}
+}

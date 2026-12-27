@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -177,5 +178,44 @@ func TestHTTP3GracefulShutdown(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func TestHTTP3LargeResponse(t *testing.T) {
+	version, err := exec.Command("curl", "-V").Output()
+	if err != nil || !strings.Contains(string(version), " HTTP3 ") {
+		t.Skip("curl with HTTP/3 required")
+	}
+	want := make([]byte, 5<<20)
+	if _, err := rand.Read(want); err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Config{}, func(c *Context) error {
+		_, err := c.Response.Write(want)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	tlsConfig := h3TestTLS(t)
+	go func() { done <- server.ServeHTTP3(ctx, socket, tlsConfig) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	// Sending one packet per stream and millisecond takes over five seconds.
+	got, err := exec.Command("curl", "--http3-only", "--noproxy", "*", "--insecure", "--silent",
+		"--fail", "--max-time", "5", "https://"+socket.LocalAddr().String()+"/").Output()
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("received %d of %d bytes, content equal=%v: %v", len(got), len(want), bytes.Equal(got, want), err)
 	}
 }

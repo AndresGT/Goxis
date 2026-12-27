@@ -193,7 +193,7 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 		c.application.expire(now)
 		if streams != nil && streams.started && streams.pollsApplication() && !nextAppPoll.After(now) {
 			if streams.plan.live != nil {
-				streams.plan.live.setBackpressure(len(c.recovery[2].pending) >= 24)
+				streams.plan.live.setBackpressure(len(c.recovery[2].pending) >= c.congestion.flightLimit())
 			}
 			frames, err := streams.pollApplication()
 			if err != nil {
@@ -205,6 +205,10 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 				return err
 			}
 			nextAppPoll = now.Add(time.Millisecond)
+			if streams.plan.live != nil && len(frames) > 0 {
+				// Keep moving data while the application and the window allow it.
+				nextAppPoll = now
+			}
 		}
 		if c.idle > 0 && streams.started {
 			if code, reason, closing := streams.plan.live.closeRequest(); closing {
@@ -330,6 +334,8 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 		}
 		if c.idle > 0 && streams.started && c.expected != previous {
 			deadline = time.Now().Add(c.idle)
+			// An ACK can open the window and new data can unblock a reader.
+			nextAppPoll = time.Now()
 		}
 		if err = c.recover(time.Now()); err != nil {
 			return err
@@ -600,17 +606,19 @@ func (c *udpHandshake) retireAcknowledgedStreams() {
 
 func (c *udpHandshake) queueStreamFrames(frames [][]byte) {
 	recovery := &c.recovery[2]
-	for _, flight := range recovery.pending {
-		if len(flight.frame) == 0 || flight.frame[0] < 8 || flight.frame[0] > 15 {
-			continue
+	if c.streams != nil && len(c.streams.resetSent) > 0 {
+		for _, flight := range recovery.pending {
+			if len(flight.frame) == 0 || flight.frame[0] < 8 || flight.frame[0] > 15 {
+				continue
+			}
+			id, _ := quicvarint.Read(bytes.NewReader(flight.frame[1:]))
+			if c.streams.resetSent[id] {
+				flight.acked = true
+				flight.frame = nil
+			}
 		}
-		id, _ := quicvarint.Read(bytes.NewReader(flight.frame[1:]))
-		if c.streams.resetSent[id] {
-			flight.acked = true
-			flight.frame = nil
-		}
+		recovery.pending = compactFlights(recovery.pending)
 	}
-	recovery.pending = compactFlights(recovery.pending)
 	for _, frame := range frames {
 		if frame[0] >= 8 && frame[0] <= 15 {
 			id, _ := quicvarint.Read(bytes.NewReader(frame[1:]))
@@ -668,6 +676,14 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 	if keys == nil || pn >= c.packetLimit() || slot != 2 && pn >= maxLivePackets {
 		return 0, 0, errPacket
 	}
+	// Check pacing before spending an encryption on a packet that has to wait.
+	if eliciting && !probe && c.paceAt.After(time.Now().Add(pacingBurst)) {
+		if !c.pacingBlocked {
+			updateMetrics(func(m *Metrics) { m.Paced++ })
+		}
+		c.pacingBlocked = true
+		return 0, 0, errPaced
+	}
 	if slot == 0 && (!c.server || eliciting) {
 		frame = append(append([]byte(nil), frame...), make([]byte, 1200-len(frame))...)
 	}
@@ -701,13 +717,6 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 	}
 	if eliciting && !probe && !c.congestion.canSend(len(packet)) {
 		return 0, 0, errCongested
-	}
-	if eliciting && !probe && time.Now().Before(c.paceAt) {
-		if !c.pacingBlocked {
-			updateMetrics(func(m *Metrics) { m.Paced++ })
-		}
-		c.pacingBlocked = true
-		return 0, 0, errPaced
 	}
 	var control []byte
 	if eliciting && c.ecn {

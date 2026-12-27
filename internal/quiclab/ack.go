@@ -145,11 +145,14 @@ type sentCryptoPacket struct {
 }
 
 type packetRecovery struct {
-	sent                    map[uint64]sentCryptoPacket
-	pending                 []*cryptoFlight
-	seen                    map[uint64]bool
-	seenRing                []receivedPacket
-	lastPrune               uint64
+	sent      map[uint64]sentCryptoPacket
+	pending   []*cryptoFlight
+	seen      map[uint64]bool
+	seenRing  []receivedPacket
+	lastPrune uint64
+	// Packets below lossFloor are no longer outstanding. Packets below ackFloor
+	// need no further ACK. Both keep long transfers from rescanning history.
+	lossFloor, ackFloor     uint64
 	largestAck              uint64
 	lastSent                time.Time
 	blocked                 bool
@@ -227,6 +230,10 @@ func (r *packetRecovery) acknowledge(ranges []ackRange, now time.Time, estimate 
 func (r *packetRecovery) trackedACKs(ranges []ackRange) []uint64 {
 	var acknowledged []uint64
 	for _, span := range ranges {
+		if span.last < r.ackFloor {
+			continue
+		}
+		span.first = max(span.first, r.ackFloor)
 		if span.last-span.first < uint64(len(r.sent)) {
 			for pn := span.first; pn <= span.last; pn++ {
 				if packet, ok := r.sent[pn]; ok && !packet.acked {
@@ -267,10 +274,27 @@ func (r rttEstimate) lossDelay() time.Duration {
 	return max(rtt+rtt/8, clockGranularity)
 }
 
+func (r *packetRecovery) advanceFloors() {
+	for r.lossFloor < r.largestAck {
+		if packet, ok := r.sent[r.lossFloor]; ok && !packet.lost && !packet.acked {
+			break
+		}
+		r.lossFloor++
+	}
+	for r.ackFloor < r.lossFloor {
+		if packet, ok := r.sent[r.ackFloor]; ok && !packet.acked {
+			break
+		}
+		r.ackFloor++
+	}
+}
+
 func (r *packetRecovery) detectLoss(now time.Time, delay time.Duration, cc *congestion) bool {
 	detected := false
-	for pn, packet := range r.sent {
-		if packet.lost || packet.acked || pn >= r.largestAck {
+	r.advanceFloors()
+	for pn := r.lossFloor; pn < r.largestAck; pn++ {
+		packet, ok := r.sent[pn]
+		if !ok || packet.lost || packet.acked {
 			continue
 		}
 		if r.largestAck-pn < labPacketThreshold && now.Before(packet.at.Add(delay)) {
@@ -291,9 +315,11 @@ func (r *packetRecovery) detectLoss(now time.Time, delay time.Duration, cc *cong
 func (c *udpHandshake) lossDeadline() time.Time {
 	var earliest time.Time
 	delay := c.rtt.lossDelay()
-	for _, r := range c.recovery {
-		for pn, packet := range r.sent {
-			if packet.lost || packet.acked || pn >= r.largestAck {
+	for i := range c.recovery {
+		r := &c.recovery[i]
+		for pn := r.lossFloor; pn < r.largestAck; pn++ {
+			packet, ok := r.sent[pn]
+			if !ok || packet.lost || packet.acked {
 				continue
 			}
 			due := packet.at.Add(delay)
@@ -323,6 +349,7 @@ func (c *udpHandshake) recover(now time.Time) error {
 		if r.blocked {
 			continue
 		}
+	flights:
 		for _, flight := range r.pending {
 			probe := probeDue && slot == probeSlot
 			if flight.transmitted && !probe {
@@ -334,7 +361,7 @@ func (c *udpHandshake) recover(now time.Time) error {
 				r.blocked = true
 				continue
 			case errCongested, errPaced:
-				continue
+				break flights
 			case nil:
 			default:
 				return err
@@ -354,7 +381,10 @@ func (c *udpHandshake) recover(now time.Time) error {
 			if rtt == 0 {
 				rtt = initialRTT
 			}
-			c.paceAt = now.Add(time.Duration(size) * rtt * 4 / (5 * time.Duration(c.congestion.window)))
+			if c.paceAt.Before(now) {
+				c.paceAt = now
+			}
+			c.paceAt = c.paceAt.Add(time.Duration(size) * rtt * 4 / (5 * time.Duration(c.congestion.window)))
 			r.lastSent = now
 			flight.latest, flight.transmitted = pn, true
 			if probe {

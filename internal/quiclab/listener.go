@@ -30,6 +30,12 @@ type labSessionSocket struct {
 func (s *labSessionSocket) SetReadDeadline(t time.Time) error { s.deadline = t; return nil }
 
 func (s *labSessionSocket) ReadMsgUDPAddrPort(data, control []byte) (int, int, int, netip.AddrPort, error) {
+	// Prefer queued packets over an expired deadline so busy senders see ACKs.
+	select {
+	case d := <-s.inbox:
+		return copy(data, d.data), copy(control, d.control), 0, d.from, nil
+	default:
+	}
 	timer := time.NewTimer(time.Until(s.deadline))
 	defer timer.Stop()
 	select {
