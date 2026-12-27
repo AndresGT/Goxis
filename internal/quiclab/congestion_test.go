@@ -140,7 +140,7 @@ func TestFlightLimitFollowsBoundedWindow(t *testing.T) {
 		c.sent(labMaxDatagramSize)
 		c.acknowledged(labMaxDatagramSize, time.Unix(10, 0))
 	}
-	if c.window != maximumWindow || c.flightLimit()*900 < c.window {
+	if c.window != maximumWindow || c.flightLimit()*liveChunk < c.window {
 		t.Fatalf("window = %d, flight limit = %d", c.window, c.flightLimit())
 	}
 }

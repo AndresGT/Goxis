@@ -13,6 +13,12 @@ const (
 	streamCount        = 4
 	labStreamCount     = 16
 	labConnectionBytes = 256 << 10
+	labChunk           = 900
+	// A packet with this much stream data never exceeds 1200 bytes, the size
+	// every QUIC path carries. Each stream sends a few per round.
+	liveChunk         = 1130
+	liveChunksPerPoll = 16
+	liveWriteBuffer   = 64 << 10
 	// Live windows bound receive throughput to one window per round trip and
 	// the unread bytes kept for each stream and connection.
 	liveStreamWindow     = 256 << 10
@@ -251,25 +257,29 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 			keep = append(keep, w)
 			continue
 		}
-		connLimit := s.peer.connection
+		connLimit, chunk, rounds := s.peer.connection, uint64(liveChunk), liveChunksPerPoll
 		if s.plan.live == nil {
 			limit, connLimit = min(limit, maxCryptoBytes), min(connLimit, labConnectionBytes)
+			chunk, rounds = labChunk, 1
 		}
-		room := min(limit-w.offset, connLimit-s.sentBytes, 900)
-		// At the hard byte cap a producer can still finish with an empty FIN.
-		if room == 0 && s.plan.live == nil && w.offset < maxCryptoBytes && s.sentBytes < labConnectionBytes {
-			keep = append(keep, w)
-			continue
-		}
-		data, fin, err := w.produce(int(room))
-		if err != nil {
-			return nil, err
-		}
-		if uint64(len(data)) > room || s.plan.live == nil && room == 0 && !fin {
-			return nil, errFlowControl
-		}
-		w.idle = len(data) == 0 && !fin
-		if len(data) > 0 || fin {
+		finished := false
+		for range rounds {
+			room := min(limit-w.offset, connLimit-s.sentBytes, chunk)
+			// At the hard byte cap a producer can still finish with an empty FIN.
+			if room == 0 && s.plan.live == nil && w.offset < maxCryptoBytes && s.sentBytes < labConnectionBytes {
+				break
+			}
+			data, fin, err := w.produce(int(room))
+			if err != nil {
+				return nil, err
+			}
+			if uint64(len(data)) > room || s.plan.live == nil && room == 0 && !fin {
+				return nil, errFlowControl
+			}
+			w.idle = len(data) == 0 && !fin
+			if w.idle {
+				break
+			}
 			kind := byte(0x0e)
 			if fin {
 				kind |= 1
@@ -279,8 +289,12 @@ func (s *streamSession) pollApplication() ([][]byte, error) {
 			s.sentBytes += uint64(len(data))
 			s.sendFinal[id] = w.offset
 			s.opened[id] = true
+			if fin {
+				finished = true
+				break
+			}
 		}
-		if !fin {
+		if !finished {
 			keep = append(keep, w)
 		}
 	}

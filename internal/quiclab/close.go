@@ -26,7 +26,7 @@ func (c *udpHandshake) finishClosing(ctx context.Context, frame []byte) error {
 	if socket, ok := c.socket.(*labSessionSocket); ok {
 		socket.wake = nil // The application has nothing left to send.
 	}
-	buf := make([]byte, 65535)
+	buf := make([]byte, liveDatagramSize)
 	if err := c.socket.SetReadDeadline(deadline); err != nil {
 		return err
 	}

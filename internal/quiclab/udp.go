@@ -48,6 +48,19 @@ type udpHandshake struct {
 	expected, sendPN, offset       [3]uint64
 	received, sent                 int
 	validated, parametersValidated bool
+	batch                          packetBatch
+	ackRanges                      []ackRange
+	ackDue                         bool
+	clock                          time.Time
+}
+
+// now is the time of the current loop step. Reading the clock for every packet
+// is expensive on systems without a fast time source.
+func (c *udpHandshake) now() time.Time {
+	if c.clock.IsZero() {
+		return time.Now()
+	}
+	return c.clock
 }
 
 func (c *udpHandshake) start(ctx context.Context) ([]CryptoData, error) {
@@ -195,94 +208,106 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 			return err
 		}
 	}
-	buf := make([]byte, 65535)
+	size := 65535
+	if c.idle > 0 {
+		size = liveDatagramSize
+	}
+	buf := make([]byte, size)
+	drained := 0
 	var lingerUntil, nextAppPoll time.Time
 	var oob [128]byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		now := time.Now()
-		c.application.expire(now)
-		if streams != nil && streams.started && streams.pollsApplication() && !nextAppPoll.After(now) {
-			if streams.plan.live != nil {
-				streams.plan.live.setBackpressure(len(c.recovery[2].pending) >= c.congestion.flightLimit())
-			}
-			frames, err := streams.pollApplication()
-			if err != nil {
+		if drained == 0 {
+			now := time.Now()
+			c.clock = now
+			c.application.expire(now)
+			if err := c.sendACK(); err != nil {
 				return err
 			}
-			c.queueStreamFrames(frames)
-			c.retireAcknowledgedStreams()
-			if err = c.recover(now); err != nil {
+			if streams != nil && streams.started && streams.pollsApplication() && !nextAppPoll.After(now) {
+				if streams.plan.live != nil {
+					streams.plan.live.setBackpressure(len(c.recovery[2].pending) >= c.congestion.flightLimit())
+				}
+				frames, err := streams.pollApplication()
+				if err != nil {
+					return err
+				}
+				c.queueStreamFrames(frames)
+				c.retireAcknowledgedStreams()
+				if err = c.recover(now); err != nil {
+					return err
+				}
+				nextAppPoll = now.Add(time.Millisecond)
+				if streams.plan.live != nil {
+					// Streams wake the loop, so an idle connection does not poll.
+					nextAppPoll = now.Add(liveIdlePoll)
+					if len(frames) > 0 {
+						// Keep moving data while the application and the window allow it.
+						nextAppPoll = now
+					}
+				}
+			}
+			if c.idle > 0 && streams.started {
+				if code, reason, closing := streams.plan.live.closeRequest(); closing {
+					frame := intsFrame(0x1d, code, uint64(len(reason)))
+					streams.plan.live.cancel()
+					return c.finishClosing(ctx, append(frame, reason...))
+				}
+			}
+			if c.idle == 0 && h.Done && c.parametersValidated && len(c.recovery[1].pending) == 0 && (streams == nil || streams.started && (streams.plan.Poll == nil || streams.applicationDone) && streams.delivered >= streams.plan.Expected && streams.writesDrained() && len(c.recovery[2].pending) == 0) {
+				if c.server && !c.validated {
+					return errPacket
+				}
+				if lingerUntil.IsZero() {
+					linger := 3 * c.rtt.pto(0)
+					if streams != nil && streams.pollsApplication() {
+						linger = max(linger, 500*time.Millisecond)
+					}
+					lingerUntil = now.Add(linger)
+				}
+				if !now.Before(lingerUntil) {
+					return nil
+				}
+			}
+			if !now.Before(deadline) {
+				return context.DeadlineExceeded
+			}
+			readUntil := deadline
+			if !lingerUntil.IsZero() && lingerUntil.Before(readUntil) {
+				readUntil = lingerUntil
+			}
+			if loss := c.lossDeadline(); !loss.IsZero() {
+				if loss.Before(readUntil) {
+					readUntil = loss
+				}
+			} else if slot, probe := c.probeDeadline(); slot >= 0 && probe.Before(readUntil) {
+				readUntil = probe
+			}
+			if c.pacingBlocked && c.paceAt.Before(readUntil) {
+				readUntil = c.paceAt
+			}
+			if streams != nil && streams.started && streams.pollsApplication() &&
+				!nextAppPoll.IsZero() && nextAppPoll.Before(readUntil) {
+				readUntil = nextAppPoll
+			}
+			if err := socket.SetReadDeadline(readUntil); err != nil {
 				return err
 			}
-			nextAppPoll = now.Add(time.Millisecond)
-			if streams.plan.live != nil {
-				// Streams wake the loop, so an idle connection does not poll.
-				nextAppPoll = now.Add(liveIdlePoll)
-				if len(frames) > 0 {
-					// Keep moving data while the application and the window allow it.
-					nextAppPoll = now
-				}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		}
-		if c.idle > 0 && streams.started {
-			if code, reason, closing := streams.plan.live.closeRequest(); closing {
-				frame := intsFrame(0x1d, code, uint64(len(reason)))
-				streams.plan.live.cancel()
-				return c.finishClosing(ctx, append(frame, reason...))
-			}
-		}
-		if c.idle == 0 && h.Done && c.parametersValidated && len(c.recovery[1].pending) == 0 && (streams == nil || streams.started && (streams.plan.Poll == nil || streams.applicationDone) && streams.delivered >= streams.plan.Expected && streams.writesDrained() && len(c.recovery[2].pending) == 0) {
-			if c.server && !c.validated {
-				return errPacket
-			}
-			if lingerUntil.IsZero() {
-				linger := 3 * c.rtt.pto(0)
-				if streams != nil && streams.pollsApplication() {
-					linger = max(linger, 500*time.Millisecond)
-				}
-				lingerUntil = now.Add(linger)
-			}
-			if !now.Before(lingerUntil) {
-				return nil
-			}
-		}
-		if !now.Before(deadline) {
-			return context.DeadlineExceeded
-		}
-		readUntil := deadline
-		if !lingerUntil.IsZero() && lingerUntil.Before(readUntil) {
-			readUntil = lingerUntil
-		}
-		if loss := c.lossDeadline(); !loss.IsZero() {
-			if loss.Before(readUntil) {
-				readUntil = loss
-			}
-		} else if slot, probe := c.probeDeadline(); slot >= 0 && probe.Before(readUntil) {
-			readUntil = probe
-		}
-		if c.pacingBlocked && c.paceAt.Before(readUntil) {
-			readUntil = c.paceAt
-		}
-		if streams != nil && streams.started && streams.pollsApplication() &&
-			!nextAppPoll.IsZero() && nextAppPoll.Before(readUntil) {
-			readUntil = nextAppPoll
-		}
-		if err := socket.SetReadDeadline(readUntil); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
 		}
 		n, oobN, _, from, err := socket.ReadMsgUDPAddrPort(buf, oob[:])
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			c.clock, drained = time.Now(), 0
 			if errors.Is(err, errWoken) {
-				nextAppPoll = time.Now()
+				nextAppPoll = c.clock
 				continue
 			}
 			var timeout net.Error
@@ -295,6 +320,9 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 				continue
 			}
 			return err
+		}
+		if drained == 0 {
+			c.clock = time.Now()
 		}
 		if c.idle == 0 && !loopback(from) {
 			continue
@@ -320,6 +348,7 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 			}
 		}
 		if from != c.peer {
+			drained = 0
 			if _, ok := c.socket.(*labSessionSocket); ok && c.validated && h.Done {
 				if err := c.validatePath(buf[:n], from, time.Now()); err != nil {
 					return err
@@ -354,11 +383,19 @@ func runSession(ctx context.Context, c udpHandshake, randomID bool) (runErr erro
 			return errStatelessReset
 		}
 		if c.idle > 0 && streams.started && c.expected != previous {
-			deadline = time.Now().Add(c.idleTimeout())
+			deadline = c.clock.Add(c.idleTimeout())
 			// An ACK can open the window and new data can unblock a reader.
-			nextAppPoll = time.Now()
+			nextAppPoll = c.clock
+			if drained < maxDrain && c.hasQueued() {
+				drained++
+				continue
+			}
 		}
-		if err = c.recover(time.Now()); err != nil {
+		drained = 0
+		if err := c.sendACK(); err != nil {
+			return err
+		}
+		if err = c.recover(c.clock); err != nil {
 			return err
 		}
 	}
@@ -410,7 +447,7 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 		var payload []byte
 		if slot == 2 && c.application.read != nil {
 			phase := c.application.readPhase
-			pn, payload, err = c.application.open(packet.Wire, packet.PNOffset, c.expected[2], c.sendPN[2], time.Now(), 3*c.rtt.pto(0), true)
+			pn, payload, err = c.application.open(packet.Wire, packet.PNOffset, c.expected[2], c.sendPN[2], c.now(), 3*c.rtt.pto(0), true)
 			if err == nil && phase != c.application.readPhase {
 				updateMetrics(func(m *Metrics) { m.KeyUpdates++ })
 			}
@@ -472,7 +509,7 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 				if err != nil {
 					return fmt.Errorf("quiclab: frame %#x in space %d: %w", kind, slot, err)
 				}
-				now := time.Now()
+				now := c.now()
 				c.processECN(r, ranges, counts, pn, now)
 				if r.acknowledge(ranges, now, &c.rtt, &c.congestion) && (!c.server || c.validated) {
 					c.ptoCount = 0
@@ -567,7 +604,10 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 			c.parametersValidated = true
 		}
 		r.recordPacket(pn, elicits)
-		if elicits {
+		if c.idle > 0 && slot == 2 {
+			c.ackRanges = addRange(c.ackRanges, pn)
+			c.ackDue = c.ackDue || elicits
+		} else if elicits {
 			if _, _, err := c.sendPacket(slot, singleACK(pn, r.marks), false, false); err != nil && err != errAmplification {
 				return err
 			}
@@ -598,6 +638,9 @@ func (c *udpHandshake) receive(datagram []byte, mark byte) error {
 				}
 				live.ready(c.peer, c.tls.TLSState())
 			}
+		}
+		if len(out) == 0 && c.idle > 0 && c.streams.started {
+			continue // The session loop sends once per group of datagrams.
 		}
 		if err := c.send(out); err != nil {
 			return err
@@ -711,7 +754,7 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 		return 0, 0, errPacket
 	}
 	// Check pacing before spending an encryption on a packet that has to wait.
-	if eliciting && !probe && c.paceAt.After(time.Now().Add(pacingBurst)) {
+	if eliciting && !probe && c.paceAt.After(c.now().Add(pacingBurst)) {
 		if !c.pacingBlocked {
 			updateMetrics(func(m *Metrics) { m.Paced++ })
 		}
@@ -731,7 +774,7 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 		first := byte(0x43)
 		if c.application.write != nil {
 			var phase byte
-			keys, phase, err = c.application.sending(pn, time.Now())
+			keys, phase, err = c.application.sending(pn, c.now())
 			if err != nil {
 				return 0, 0, err
 			}
@@ -751,6 +794,14 @@ func (c *udpHandshake) sendPacket(slot int, frame []byte, eliciting, probe bool)
 	}
 	if eliciting && !probe && !c.congestion.canSend(len(packet)) {
 		return 0, 0, errCongested
+	}
+	if c.batch.enabled && slot == 2 && eliciting && !probe {
+		if err := c.queuePacket(packet); err != nil {
+			return 0, 0, err
+		}
+		c.sent += len(packet)
+		c.sendPN[slot]++
+		return pn, len(packet), nil
 	}
 	var control []byte
 	if eliciting && c.ecn {

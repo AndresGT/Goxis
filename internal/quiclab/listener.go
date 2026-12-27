@@ -51,7 +51,11 @@ func (s *labSessionSocket) ReadMsgUDPAddrPort(data, control []byte) (int, int, i
 		return copy(data, d.data), copy(control, d.control), 0, d.from, nil
 	default:
 	}
-	timer := time.NewTimer(time.Until(s.deadline))
+	wait := time.Until(s.deadline)
+	if wait <= 0 {
+		return 0, 0, 0, s.peer, os.ErrDeadlineExceeded
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-s.ctx.Done():
@@ -117,10 +121,11 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait(); _ = socket.SetReadDeadline(time.Time{}) }()
-	ecn := enableECN(socket)
+	ecn, gso := enableECN(socket), false
 	registry := &labRegistry{routes: make(map[labRoute]*labSessionSocket), short: make(map[string]*labSessionSocket)}
 	if idle > 0 {
 		_ = socket.SetReadBuffer(liveSocketBuffer)
+		gso = supportsGSO(socket)
 		registry.resets = make(map[resetRoute]*labSessionSocket)
 		if _, err := rand.Read(registry.resetKey[:]); err != nil {
 			return err
@@ -129,6 +134,7 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 	completed := make(chan *labSessionSocket, limit)
 	active := 0
 	draining := false
+	expired := true // Renewing the deadline for each datagram is costly.
 	data, control := make([]byte, 65535), make([]byte, 128)
 	for {
 		for i := len(completed); i > 0; i-- {
@@ -157,11 +163,15 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 		if draining && active == 0 {
 			return nil
 		}
-		if err := socket.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
-			return err
+		if expired {
+			if err := socket.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+				return err
+			}
+			expired = false
 		}
 		n, oobN, _, peer, err := socket.ReadMsgUDPAddrPort(data, control)
 		if errors.Is(err, os.ErrDeadlineExceeded) {
+			expired = true
 			continue
 		}
 		if err != nil {
@@ -242,6 +252,7 @@ func serveUDPStreams(ctx context.Context, socket *net.UDPConn, config *tls.Confi
 				plan := exchange(sessionCtx, h)
 				if plan.live != nil {
 					c.idle = idle
+					c.batch.enabled = gso
 					session.wake = plan.live.wake
 					defer plan.live.cancel()
 				}

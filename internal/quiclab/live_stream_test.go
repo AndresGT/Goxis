@@ -49,7 +49,7 @@ func TestLiveStreamDeadlineAndCancellation(t *testing.T) {
 		t.Fatalf("read deadline: %v", err)
 	}
 	_ = s.SetWriteDeadline(time.Now().Add(30 * time.Millisecond))
-	if n, err := s.Write(make([]byte, streamWindow+1)); n != streamWindow || !errors.Is(err, os.ErrDeadlineExceeded) {
+	if n, err := s.Write(make([]byte, liveWriteBuffer+1)); n != liveWriteBuffer || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("partial write: %d, %v", n, err)
 	}
 	_ = s.SetWriteDeadline(time.Time{})

@@ -29,7 +29,7 @@ func (c *congestion) canSend(size int) bool {
 // flightLimit is the number of queued packets needed to fill the window, plus
 // a small reserve that can leave as soon as an ACK arrives.
 func (c *congestion) flightLimit() int {
-	return max(minimumFlight, c.window/900+8)
+	return max(minimumFlight, c.window/liveChunk+8)
 }
 
 func (c *congestion) sent(size int) {

@@ -19,6 +19,7 @@ type Stream struct {
 	changed                     chan struct{}
 	readDeadline, writeDeadline time.Time
 	readData, writeData         []byte
+	writeBuffer                 []byte // The whole allocation behind writeData.
 	readConsumed                int
 	fin, closed                 bool
 	readErr, writeErr           error
@@ -127,8 +128,17 @@ func (s *Stream) Write(p []byte) (int, error) {
 			s.mu.Unlock()
 			return written, err
 		}
-		n := min(len(p), streamWindow-len(s.writeData))
-		s.writeData = append(s.writeData, p[:n]...)
+		n := min(len(p), liveWriteBuffer-len(s.writeData))
+		if len(s.writeData)+n > cap(s.writeData) && len(s.writeData)+n <= cap(s.writeBuffer) {
+			// Reuse the space of the data already sent.
+			s.writeData = s.writeBuffer[:copy(s.writeBuffer[:cap(s.writeBuffer)], s.writeData)]
+		}
+		if len(s.writeData)+n > cap(s.writeData) {
+			s.writeData = append(s.writeData, p[:n]...)
+			s.writeBuffer = s.writeData
+		} else {
+			s.writeData = append(s.writeData, p[:n]...)
+		}
 		written += n
 		p = p[n:]
 		changed, deadline := s.changed, s.writeDeadline

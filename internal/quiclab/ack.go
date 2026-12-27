@@ -332,6 +332,14 @@ func (c *udpHandshake) lossDeadline() time.Time {
 }
 
 func (c *udpHandshake) recover(now time.Time) error {
+	c.clock = now
+	if err := c.sendFlights(now); err != nil {
+		return err
+	}
+	return c.flushBatch()
+}
+
+func (c *udpHandshake) sendFlights(now time.Time) error {
 	probeSlot, probeDeadline := c.probeDeadline()
 	c.pacingBlocked = false
 	probeDue := probeSlot >= 0 && !now.Before(probeDeadline) && c.lossDeadline().IsZero()
