@@ -15,7 +15,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -28,6 +28,13 @@ jobs:
       - run: go vet ./...
       - run: go build ./...
       - run: go test -race ./...
+      - name: Short stress run
+        working-directory: tools/stress/client
+        run: |
+          go vet ./...
+          go run . -race -d 3s -soak 20s -run overload,ratelimit,loss,soak,shutdown
+          # The race detector leaves too little CPU for this one.
+          go run . -d 3s -run chaos
 
   token-stores:
     runs-on: ubuntu-latest
